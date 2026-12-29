@@ -1,3 +1,5 @@
+import os
+
 #
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 # This file is a part of the vllm-ascend project.
@@ -14,7 +16,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-
 from functools import lru_cache, partial, wraps
 from inspect import signature
 
@@ -48,7 +49,9 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
@@ -273,6 +276,67 @@ def _normalize_causal_cache_indices(cache_indices: torch.Tensor) -> torch.Tensor
     if cache_indices.dim() == 2:
         return cache_indices[:, 0].contiguous()
     raise ValueError(f"GDN causal cache_indices must be 1D or 2D, got shape={tuple(cache_indices.shape)}")
+
+
+def _try_ascendc_gdn_recurrent(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    state: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    actual_seq_lengths: torch.Tensor | None,
+    ssm_state_indices: torch.Tensor,
+    num_accepted_tokens: torch.Tensor | None,
+    recurrent_fusion_kwargs: dict,
+    max_query_len: int,
+) -> torch.Tensor | None:
+    if (
+        not recurrent_fusion_kwargs
+        or os.environ.get("VLLM_ASCEND_DISABLE_ASCENDC_GDN", "0") == "1"
+        or get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3)
+        or not hasattr(torch.ops, "_C_ascend")
+        or not hasattr(torch.ops._C_ascend, "gdn_aiv_recurrent_bf16")
+        or max_query_len > 8
+        or actual_seq_lengths is None
+        or actual_seq_lengths.dim() != 1
+        or not (2 <= actual_seq_lengths.numel() <= 129)
+    ):
+        return None
+    alog = recurrent_fusion_kwargs.get("A_log")
+    dtbias = recurrent_fusion_kwargs.get("dt_bias")
+    if (
+        alog is None
+        or dtbias is None
+        or q.dtype != torch.bfloat16
+        or k.dtype != torch.bfloat16
+        or v.dtype != torch.bfloat16
+        or state.dtype != torch.bfloat16
+        or g.dtype != torch.bfloat16
+        or beta.dtype != torch.bfloat16
+        or alog.dtype != torch.float32
+        or dtbias.dtype != torch.float32
+        or q.dim() != 3
+        or v.dim() != 3
+        or state.dim() != 4
+        or q.shape[2] != 128
+        or v.shape[2] != 128
+        or v.shape[1] > 64
+        or v.shape[1] % q.shape[1] != 0
+        or q.stride(2) != 1
+        or q.stride(1) != 128
+        or k.stride(2) != 1
+        or k.stride(1) != 128
+        or v.stride(2) != 1
+        or v.stride(1) != 128
+        or state.stride(3) != 1
+        or state.stride(2) != 128
+    ):
+        return None
+    return torch.ops._C_ascend.gdn_aiv_recurrent_bf16(
+        q, k, v, state, g, beta, alog, dtbias, actual_seq_lengths, ssm_state_indices, num_accepted_tokens, float(scale)
+    )
 
 
 @lru_cache(maxsize=1)
@@ -1185,27 +1249,46 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     )
                 else:
                     actual_seq_lengths = attn_metadata.spec_decode_metadata.actual_seq_lengths
-                    core_attn_out_spec = recurrent_gated_delta_rule(
+                    spec_sidx = (
+                        spec_state_indices_tensor
+                        if attn_metadata.spec_decode_metadata.use_native_2d_state_indices
+                        else _flatten_recurrent_state_indices(
+                            spec_state_indices_tensor,
+                            query_spec.shape[1],
+                            spec_causal_conv1d_meta.query_start_loc,
+                        )
+                    )
+                    spec_nacc = spec_causal_conv1d_meta.num_accepted_tokens.to(torch.int32)
+                    ascendc_out = _try_ascendc_gdn_recurrent(
                         query_spec.squeeze(0),
                         key_spec.squeeze(0),
                         value_spec.squeeze(0),
                         ssm_state,
-                        g=g_spec.squeeze(0),
-                        beta=beta_spec.squeeze(0),
-                        scale=key_spec.shape[-1] ** -0.5,
-                        actual_seq_lengths=actual_seq_lengths,
-                        ssm_state_indices=(
-                            spec_state_indices_tensor
-                            if attn_metadata.spec_decode_metadata.use_native_2d_state_indices
-                            else _flatten_recurrent_state_indices(
-                                spec_state_indices_tensor,
-                                query_spec.shape[1],
-                                spec_causal_conv1d_meta.query_start_loc,
-                            )
-                        ),
-                        num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens.to(torch.int32),
-                        **recurrent_fusion_kwargs,
-                    ).unsqueeze(0)
+                        g_spec.squeeze(0),
+                        beta_spec.squeeze(0),
+                        key_spec.shape[-1] ** -0.5,
+                        actual_seq_lengths,
+                        spec_sidx,
+                        spec_nacc,
+                        recurrent_fusion_kwargs,
+                        self.num_spec + 1,
+                    )
+                    if ascendc_out is not None:
+                        core_attn_out_spec = ascendc_out.unsqueeze(0)
+                    else:
+                        core_attn_out_spec = recurrent_gated_delta_rule(
+                            query_spec.squeeze(0),
+                            key_spec.squeeze(0),
+                            value_spec.squeeze(0),
+                            ssm_state,
+                            g=g_spec.squeeze(0),
+                            beta=beta_spec.squeeze(0),
+                            scale=key_spec.shape[-1] ** -0.5,
+                            actual_seq_lengths=actual_seq_lengths,
+                            ssm_state_indices=spec_sidx,
+                            num_accepted_tokens=spec_nacc,
+                            **recurrent_fusion_kwargs,
+                        ).unsqueeze(0)
         else:
             core_attn_out_spec, last_recurrent_state = None, None
 
@@ -1245,21 +1328,39 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     ssm_state_indices=non_spec_state_indices_tensor,
                 )
             else:
-                core_attn_out_decode = recurrent_gated_delta_rule(
+                dec_sidx = _flatten_recurrent_state_indices(
+                    non_spec_state_indices_tensor,
+                    num_decode_tokens,
+                )
+                ascendc_dec = _try_ascendc_gdn_recurrent(
                     query_decode.squeeze(0),
                     key_decode.squeeze(0),
                     value_decode.squeeze(0),
                     ssm_state,
-                    g=g_decode.squeeze(0),
-                    beta=beta_decode.squeeze(0),
-                    scale=key_decode.shape[-1] ** -0.5,
-                    actual_seq_lengths=decode_metadata.actual_seq_lengths,
-                    ssm_state_indices=_flatten_recurrent_state_indices(
-                        non_spec_state_indices_tensor,
-                        num_decode_tokens,
-                    ),
-                    **recurrent_fusion_kwargs,
-                ).unsqueeze(0)
+                    g_decode.squeeze(0),
+                    beta_decode.squeeze(0),
+                    key_decode.shape[-1] ** -0.5,
+                    decode_metadata.actual_seq_lengths,
+                    dec_sidx,
+                    None,
+                    recurrent_fusion_kwargs,
+                    1,
+                )
+                if ascendc_dec is not None:
+                    core_attn_out_decode = ascendc_dec.unsqueeze(0)
+                else:
+                    core_attn_out_decode = recurrent_gated_delta_rule(
+                        query_decode.squeeze(0),
+                        key_decode.squeeze(0),
+                        value_decode.squeeze(0),
+                        ssm_state,
+                        g=g_decode.squeeze(0),
+                        beta=beta_decode.squeeze(0),
+                        scale=key_decode.shape[-1] ** -0.5,
+                        actual_seq_lengths=decode_metadata.actual_seq_lengths,
+                        ssm_state_indices=dec_sidx,
+                        **recurrent_fusion_kwargs,
+                    ).unsqueeze(0)
         else:
             core_attn_out_decode = None
 
