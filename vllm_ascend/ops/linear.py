@@ -99,7 +99,12 @@ def ascend_router_bf16_to_fp32(
     weight: torch.Tensor,
     router_w_zn: torch.Tensor,
 ) -> torch.Tensor:
-    if x.ndim == 2 and 0 < x.shape[0] <= 64 and x.dtype == torch.bfloat16 and x.is_contiguous():
+    if (
+        x.ndim == 2
+        and 0 < x.shape[0] <= (128 if get_ascend_device_type() is AscendDeviceType.A2 else 64)
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+    ):
         return torch.ops._C_ascend.router_aic_bf16_to_fp32(x, router_w_zn)
     if x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16:
         return torch.mm(x, weight.t(), out_dtype=torch.float32)
@@ -193,7 +198,9 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
         # BF16 weights (precast_fp32_weight or AscendGateLinear out_dtype=fp32),
         # cache a CATLASS zN BF16 view for router_aic_bf16_to_fp32.
         is_router_fp32_gate = getattr(layer, "precast_fp32_weight", False) or (
-            getattr(layer, "out_dtype", None) == torch.float32 and layer.weight.data.dtype == torch.bfloat16
+            get_ascend_device_type() != AscendDeviceType.A2
+            and getattr(layer, "out_dtype", None) == torch.float32
+            and layer.weight.data.dtype == torch.bfloat16
         )
         # With StaticKernel enabled on A3, CANN static-compiled aclnnMm_MatMulV3
         # beats custom router_aic_bf16_to_fp32; keep router_aic_bf16_to_fp32 active

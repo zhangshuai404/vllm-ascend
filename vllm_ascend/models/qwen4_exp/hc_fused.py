@@ -58,6 +58,16 @@ def _in_aclgraph_capture_or_warmup() -> bool:
 # this is a rollout/performance boundary, not a kernel shape restriction.
 _HC_DECOMPOSED_MAX_ROWS = 64
 _HC_DECOMPOSED_MAX_ROWS_NON_POW2 = 64
+_HC_DECOMPOSED_MAX_ROWS_A3 = 128
+
+
+@lru_cache(maxsize=1)
+def _hc_decomposed_max_rows_for_device() -> int:
+    if get_ascend_device_type() is AscendDeviceType.A3:
+        return _HC_DECOMPOSED_MAX_ROWS_A3
+    return _HC_DECOMPOSED_MAX_ROWS
+
+
 # Two-stream segmented normalization amortizes its setup at medium row counts.
 # Retain the conservative cross-device dispatch point; A3-only calibration is
 # not sufficient to lower this threshold for every supported device.
@@ -118,7 +128,7 @@ def _textgr_decomposed_mix(
         and use_combine
         and fuse_down_activation
         and hc_count == 4
-        and normalized.shape[0] >= 24
+        and normalized.shape[0] >= (20 if get_ascend_device_type() is AscendDeviceType.A2 else 24)
         and normalized.dtype == torch.bfloat16
         and normalized.is_contiguous()
         and normalized.shape[1] % 256 == 0
@@ -141,11 +151,14 @@ def _textgr_decomposed_mix(
         gate = torch.ops._C_ascend.hc_aic_wup_bf16(activated, up)
     else:
         gate = F.linear(activated, up)
+    _is_a2 = get_ascend_device_type() is AscendDeviceType.A2
+    _gm_min_t = 32 if _is_a2 else 16
+    _gm_min_d = 8192 if _is_a2 else 10240
     if (
         use_ascendc
         and hc_count == 4
-        and normalized.shape[0] >= 16
-        and normalized.shape[1] >= 10240
+        and normalized.shape[0] >= _gm_min_t
+        and normalized.shape[1] >= _gm_min_d
         and normalized.shape[1] % 64 == 0
         and normalized.dtype == torch.bfloat16
         and gate.dtype == torch.bfloat16
@@ -167,8 +180,7 @@ def _can_use_textgr_nz_runtime(hidden_states: torch.Tensor, hc_count: int) -> bo
     if hidden_states.dtype != torch.bfloat16 or hidden_states.ndim != 2 or hidden_states.stride(-1) != 1:
         return False
     rows = hidden_states.shape[0]
-    group_dim = hidden_states.shape[1] // hc_count
-    max_rows = _HC_DECOMPOSED_MAX_ROWS if (group_dim & (group_dim - 1)) == 0 else _HC_DECOMPOSED_MAX_ROWS_NON_POW2
+    max_rows = _hc_decomposed_max_rows_for_device()
     return 0 < rows <= max_rows and _in_aclgraph_capture_or_warmup()
 
 
@@ -265,7 +277,8 @@ def _qwen4_exp_textgr_combine_and_mix_op(
             and gamma.dtype in (torch.bfloat16, torch.float32)
             and gamma.is_contiguous()
             and hidden_states.shape[1] % 64 == 0
-            and hidden_states.shape[1] <= 8192
+            and hidden_states.shape[1] <= 10240
+            and get_ascend_device_type() is not AscendDeviceType.A2
             and _use_ascendc_hc_kernels()
             and hasattr(torch.ops._C_ascend, "hc_aiv_combine_final_norm_bf16")
         ):
@@ -463,13 +476,7 @@ class AscendTextGatedResidual(GatedResidual):
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.ndim == 2
             and hidden_states.shape[1] == self.hyper_hidden_size
-            and 0
-            < hidden_states.shape[0]
-            <= (
-                _HC_DECOMPOSED_MAX_ROWS
-                if ((self.hyper_hidden_size // self.hc_count) & ((self.hyper_hidden_size // self.hc_count) - 1)) == 0
-                else _HC_DECOMPOSED_MAX_ROWS_NON_POW2
-            )
+            and 0 < hidden_states.shape[0] <= _hc_decomposed_max_rows_for_device()
             and hidden_states.stride(-1) == 1
             and _hc_decomposed_scope_active()
         )

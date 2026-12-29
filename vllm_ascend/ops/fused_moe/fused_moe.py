@@ -733,7 +733,13 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             hasattr(gate, "_router_w_zn")
             and x.dtype == torch.bfloat16
             and x.ndim == 2
-            and (torch.compiler.is_compiling() or (0 < x.shape[0] <= 64 and x.is_contiguous()))
+            and (
+                torch.compiler.is_compiling()
+                or (
+                    0 < x.shape[0] <= (128 if get_ascend_device_type() is AscendDeviceType.A2 else 64)
+                    and x.is_contiguous()
+                )
+            )
         )
 
     def _prepare_router_input(

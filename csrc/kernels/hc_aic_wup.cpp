@@ -53,15 +53,32 @@ extern "C" __global__ __aicore__ void hc_aic_wup_bf16_kernel(
     GM_ADDR ws_act, GM_ADDR w_up_zn, GM_ADDR ws_gate, uint32_t T, uint32_t D, uint32_t R)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    const uint32_t aicNum = GetBlockNum();
+    if (aicNum <= 20) {
+        if (T <= 16) {
+            if (D <= 8192) RunHcWUp<16, 416, 256, 32>(ws_act, w_up_zn, ws_gate, T, D, R);
+            else           RunHcWUp<16, 512, 160, 32>(ws_act, w_up_zn, ws_gate, T, D, R);
+        } else if (T <= 32) {
+            if (D <= 8192) RunHcWUp<32, 416, 256, 32>(ws_act, w_up_zn, ws_gate, T, D, R);
+            else           RunHcWUp<32, 512, 160, 32>(ws_act, w_up_zn, ws_gate, T, D, R);
+        } else {
+            RunHcWUp<64, 256, 256, 64>(ws_act, w_up_zn, ws_gate, T, D, R);
+        }
+        return;
+    }
     if (T <= 16) {
         if (D <= 8192) RunHcWUp<16, 384, 256, 32>(ws_act, w_up_zn, ws_gate, T, D, R);
         else           RunHcWUp<16, 448, 256, 32>(ws_act, w_up_zn, ws_gate, T, D, R);
     } else if (T <= 32) {
         if (D <= 8192) RunHcWUp<32, 384, 256, 32>(ws_act, w_up_zn, ws_gate, T, D, R);
         else           RunHcWUp<32, 448, 256, 32>(ws_act, w_up_zn, ws_gate, T, D, R);
-    } else {
+    } else if (T <= 64) {
         if (D <= 8192) RunHcWUp<64, 384, 128, 32>(ws_act, w_up_zn, ws_gate, T, D, R);
         else           RunHcWUp<64, 448, 128, 32>(ws_act, w_up_zn, ws_gate, T, D, R);
+    } else {
+        // Single-wave 24-AIC tiling for T=65..128 (22-23 tasks across 24 AICs!)
+        if (D <= 8192) RunHcWUp<128, 256, 128, 64>(ws_act, w_up_zn, ws_gate, T, D, R);
+        else           RunHcWUp<128, 256, 128, 64>(ws_act, w_up_zn, ws_gate, T, D, R);
     }
 }
 #endif
