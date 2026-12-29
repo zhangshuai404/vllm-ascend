@@ -102,14 +102,16 @@ def _resample_kernel(
 
             if is_bonus or not is_valid_rejected_draft:
                 block_max, block_argmax = tl.max(target_block_logits, axis=0, return_indices=True)
-                has_mass = block_max > float("-inf")
-                safe_block_max = tl.where(has_mass, block_max, 0.0)
-                block_sumexp = tl.where(has_mass, tl.sum(tl.exp(target_block_logits - safe_block_max), axis=0), 0.0)
                 tl.store(
                     local_argmax_ptr + req_idx * local_argmax_stride + block_idx, block_idx * BLOCK_SIZE + block_argmax
                 )
                 tl.store(local_max_ptr + req_idx * local_max_stride + block_idx, block_max)
-                tl.store(local_mass_ptr + req_idx * local_mass_stride + block_idx, block_sumexp)
+                # Fast greedy bonus: skip exp + sumexp when temperature == 0.0.
+                if temperature != 0.0:
+                    has_mass = block_max > float("-inf")
+                    safe_block_max = tl.where(has_mass, block_max, 0.0)
+                    block_sumexp = tl.where(has_mass, tl.sum(tl.exp(target_block_logits - safe_block_max), axis=0), 0.0)
+                    tl.store(local_mass_ptr + req_idx * local_mass_stride + block_idx, block_sumexp)
             else:
                 target_lse = tl.load(target_rejected_logsumexp_ptr + req_idx)
                 target_log_probs = target_block_logits - target_lse
@@ -222,7 +224,6 @@ def _categorical_finalize_kernel(
     is_bonus = resample_token_idx == end_idx - 1
     rejected_draft_token = tl.load(draft_sampled_ptr + resample_token_idx + 1, mask=not is_bonus, other=0)
     is_valid_rejected_draft = rejected_draft_token >= 0
-    is_greedy_bonus = is_greedy & is_bonus
     is_random = ~is_greedy
     is_random_bonus = is_random & (is_bonus | ~is_valid_rejected_draft)
     is_random_residual = is_random & ~is_bonus & is_valid_rejected_draft
@@ -230,171 +231,171 @@ def _categorical_finalize_kernel(
     block_ids = tl.arange(0, PADDED_NUM_BLOCKS)
     valid_block_mask = block_ids < num_blocks
 
-    # Greedy bonus: select the global target argmax from per-block maxima.
-    greedy_block_max = tl.load(
-        local_max_ptr + req_idx * local_max_stride + block_ids,
-        mask=valid_block_mask & is_greedy_bonus,
-        other=float("-inf"),
-    ).to(tl.float32)
-    greedy_block_max = tl.where(greedy_block_max != greedy_block_max, float("-inf"), greedy_block_max)
-    greedy_selected_block = tl.argmax(greedy_block_max, axis=0)
-    greedy_sampled_token = tl.load(
-        local_argmax_ptr + req_idx * local_argmax_stride + greedy_selected_block,
-        mask=is_greedy_bonus,
-        other=0,
-    )
-
-    # One random value defines one point on the whole vocabulary-mass interval.
-    seed = tl.load(seed_ptr + req_state_idx)
-    position = tl.load(pos_ptr + resample_token_idx).to(tl.int32)
-    # Rejection conditions its draw; residual sampling needs a separate RNG domain.
-    position += tl.where(is_random_residual, RESAMPLE_NOISE_SALT, 0)
-    uniform = tl.max(tl.rand(tl.randint(seed, position), tl.arange(0, 1)).to(tl.float32), axis=0)
-
-    stored_block_mass = tl.load(
-        local_mass_ptr + req_idx * local_mass_stride + block_ids,
-        mask=valid_block_mask & is_random,
-        other=0.0,
-    ).to(tl.float32)
-
-    # Target-distribution blocks use local maxima; convert masses to a common scale.
-    bonus_block_max = tl.load(
-        local_max_ptr + req_idx * local_max_stride + block_ids,
-        mask=valid_block_mask & is_random_bonus,
-        other=float("-inf"),
-    ).to(tl.float32)
-    bonus_global_max = tl.max(bonus_block_max, axis=0)
-    safe_bonus_global_max = tl.where(bonus_global_max > float("-inf"), bonus_global_max, 0.0)
-    bonus_block_mass = stored_block_mass * tl.exp(bonus_block_max - safe_bonus_global_max)
-    block_mass = tl.where(is_bonus | ~is_valid_rejected_draft, bonus_block_mass, stored_block_mass)
-    block_mass = tl.where(valid_block_mask & is_random, block_mass, 0.0)
-
-    total_mass = tl.sum(block_mass, axis=0)
-    has_total_mass = total_mass > 0.0
-    global_threshold = uniform * total_mass
-    block_prefix = tl.cumsum(block_mass, axis=0)
-    candidate_blocks = tl.where(
-        (block_prefix > global_threshold) & valid_block_mask & has_total_mass,
-        block_ids,
-        PADDED_NUM_BLOCKS,
-    )
-    min_cand_block = tl.min(candidate_blocks, axis=0)
-    fallback_block = tl.max(
-        tl.where(valid_block_mask & (block_mass > 0.0), block_ids, 0),
-        axis=0,
-    )
-    selected_block = tl.where(min_cand_block < PADDED_NUM_BLOCKS, min_cand_block, fallback_block)
-    block_prefix_before = tl.sum(tl.where(valid_block_mask & (block_ids < selected_block), block_mass, 0.0), axis=0)
-    remaining_threshold = tl.maximum(global_threshold - block_prefix_before, 0.0)
-
-    # Rebuild token masses only for the selected block.
-    block_offsets = tl.arange(0, BLOCK_SIZE)
-    token_ids = selected_block * BLOCK_SIZE + block_offsets
-    valid_token_mask = token_ids < vocab_size
-    active_token_mask = valid_token_mask & is_random & has_total_mass
-    target_block_logits = tl.load(
-        target_logits_ptr + resample_token_idx * target_logits_stride + token_ids,
-        mask=active_token_mask,
-        other=float("-inf"),
-    ).to(tl.float32)
-
-    selected_block_max = tl.load(
-        local_max_ptr + req_idx * local_max_stride + selected_block,
-        mask=is_random_bonus & has_total_mass,
-        other=0.0,
-    ).to(tl.float32)
-    safe_bonus_logits = tl.where(
-        is_random_bonus & has_total_mass & valid_token_mask, target_block_logits, float("-inf")
-    )
-    selected_block_scale = tl.exp(selected_block_max - safe_bonus_global_max)
-    bonus_token_mass = tl.exp(safe_bonus_logits - selected_block_max) * selected_block_scale
-
-    target_lse = tl.load(
-        target_rejected_logsumexp_ptr + req_idx, mask=is_random_residual & has_total_mass, other=0.0
-    ).to(tl.float32)
-    residual_target_logits = tl.where(
-        is_random_residual & has_total_mass & valid_token_mask,
-        target_block_logits,
-        float("-inf"),
-    )
-    target_log_probs = residual_target_logits - target_lse
-    target_log_probs_base = target_log_probs
-    if USE_BLOCK_VERIFICATION and HAS_DRAFT_LOGITS:
-        log_p_tau = tl.load(
-            cumulative_log_p_ptr + resample_token_idx - 1,
-            mask=is_random_residual & has_total_mass & (resample_idx > 0),
-            other=0.0,
-        )
-        target_log_probs += log_p_tau
-    target_prob = tl.exp(target_log_probs)
-
-    if HAS_DRAFT_LOGITS:
-        draft_block_logits = tl.load(
-            draft_logits_ptr + req_state_idx * draft_logits_stride_0 + resample_idx * draft_logits_stride_1 + token_ids,
-            mask=valid_token_mask & (token_ids < draft_vocab_size) & is_random_residual & has_total_mass,
-            other=float("-inf"),
-        ).to(tl.float32)
-        draft_temperature = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
-        draft_block_logits = draft_block_logits / tl.where(draft_temperature != 0.0, draft_temperature, 1.0)
-        draft_lse = tl.load(
-            draft_rejected_logsumexp_ptr + req_idx, mask=is_random_residual & has_total_mass, other=0.0
-        ).to(tl.float32)
-        draft_prob = tl.exp(draft_block_logits - draft_lse)
-        residual_token_mass = tl.maximum(target_prob - draft_prob, 0.0)
-        if NAN_SAFE:
-            residual_token_mass = tl.where(
-                draft_lse != draft_lse,
-                tl.exp(target_log_probs_base),
-                residual_token_mass,
-            )
-    else:
-        residual_token_mass = tl.where(token_ids != rejected_draft_token, target_prob, 0.0)
-
-    token_mass = tl.where(is_bonus | ~is_valid_rejected_draft, bonus_token_mass, residual_token_mass)
-    token_mass = tl.where(active_token_mask, token_mass, 0.0)
-    selected_block_mass = tl.sum(token_mass, axis=0)
-    has_selected_block_mass = selected_block_mass > 0.0
-    token_prefix = tl.cumsum(token_mass, axis=0)
-    candidate_offsets = tl.where(
-        (token_prefix > remaining_threshold) & valid_token_mask & has_selected_block_mass,
-        block_offsets,
-        BLOCK_SIZE,
-    )
-    selected_offset = tl.min(candidate_offsets, axis=0)
-    fallback_offset = tl.max(tl.where(valid_token_mask & (token_mass > 0.0), block_offsets, 0), axis=0)
-    selected_offset = tl.where(selected_offset < BLOCK_SIZE, selected_offset, fallback_offset)
-
-    categorical_token = tl.minimum(selected_block * BLOCK_SIZE + selected_offset, vocab_size - 1).to(tl.int64)
-    needs_argmax_fallback = is_random & (~(has_total_mass & has_selected_block_mass))
-    if needs_argmax_fallback:
-        # Cold fallback when residual mass underflows to zero (e.g. a sharp
-        # single-token post-top_p distribution where fp32 target_prob ==
-        # draft_prob == 1.0): scan target_logits for the exact target argmax
-        # instead of emitting token 0 (<bos>), keeping zero hot-path cost.
-        best_max = tl.full((), float("-inf"), tl.float32)
-        best_token = tl.full((), 0, tl.int64)
-        for block_idx in tl.range(0, num_blocks):
-            fb_offsets = block_idx * BLOCK_SIZE + block_offsets
-            fb_mask = fb_offsets < vocab_size
-            fb_logits = tl.load(
-                target_logits_ptr + resample_token_idx * target_logits_stride + fb_offsets,
-                mask=fb_mask,
+    if is_greedy:
+        if is_bonus:
+            greedy_block_max = tl.load(
+                local_max_ptr + req_idx * local_max_stride + block_ids,
+                mask=valid_block_mask,
                 other=float("-inf"),
             ).to(tl.float32)
-            fb_logits = tl.where(fb_logits != fb_logits, float("-inf"), fb_logits)
-            fb_max = tl.max(fb_logits, axis=0)
-            fb_argmax = tl.argmax(fb_logits, axis=0)
-            fb_token = (block_idx * BLOCK_SIZE + fb_argmax).to(tl.int64)
-            is_better = fb_max > best_max
-            best_max = tl.where(is_better, fb_max, best_max)
-            best_token = tl.where(is_better, fb_token, best_token)
-        categorical_token = best_token
-    sampled_token = tl.where(is_greedy_bonus, greedy_sampled_token, categorical_token)
+            greedy_block_max = tl.where(greedy_block_max != greedy_block_max, float("-inf"), greedy_block_max)
+            greedy_selected_block = tl.argmax(greedy_block_max, axis=0)
+            greedy_sampled_token = tl.load(
+                local_argmax_ptr + req_idx * local_argmax_stride + greedy_selected_block,
+            )
+            tl.store(sampled_ptr + req_idx * sampled_stride + resample_idx, greedy_sampled_token)
+        tl.store(num_sampled_ptr + req_idx, resample_idx + 1)
+    else:
+        # One random value defines one point on the whole vocabulary-mass interval.
+        seed = tl.load(seed_ptr + req_state_idx)
+        position = tl.load(pos_ptr + resample_token_idx).to(tl.int32)
+        # Rejection conditions its draw; residual sampling needs a separate RNG domain.
+        position += tl.where(is_random_residual, RESAMPLE_NOISE_SALT, 0)
+        uniform = tl.max(tl.rand(tl.randint(seed, position), tl.arange(0, 1)).to(tl.float32), axis=0)
 
-    # Greedy rejection already wrote the target argmax in the verification kernel.
-    write_resampled_token = (~is_greedy) | is_bonus
-    tl.store(sampled_ptr + req_idx * sampled_stride + resample_idx, sampled_token, mask=write_resampled_token)
-    tl.store(num_sampled_ptr + req_idx, resample_idx + 1)
+        stored_block_mass = tl.load(
+            local_mass_ptr + req_idx * local_mass_stride + block_ids,
+            mask=valid_block_mask & is_random,
+            other=0.0,
+        ).to(tl.float32)
+
+        # Target-distribution blocks use local maxima; convert masses to a common scale.
+        bonus_block_max = tl.load(
+            local_max_ptr + req_idx * local_max_stride + block_ids,
+            mask=valid_block_mask & is_random_bonus,
+            other=float("-inf"),
+        ).to(tl.float32)
+        bonus_global_max = tl.max(bonus_block_max, axis=0)
+        safe_bonus_global_max = tl.where(bonus_global_max > float("-inf"), bonus_global_max, 0.0)
+        bonus_block_mass = stored_block_mass * tl.exp(bonus_block_max - safe_bonus_global_max)
+        block_mass = tl.where(is_bonus | ~is_valid_rejected_draft, bonus_block_mass, stored_block_mass)
+        block_mass = tl.where(valid_block_mask & is_random, block_mass, 0.0)
+
+        total_mass = tl.sum(block_mass, axis=0)
+        has_total_mass = total_mass > 0.0
+        global_threshold = uniform * total_mass
+        block_prefix = tl.cumsum(block_mass, axis=0)
+        candidate_blocks = tl.where(
+            (block_prefix > global_threshold) & valid_block_mask & has_total_mass,
+            block_ids,
+            PADDED_NUM_BLOCKS,
+        )
+        min_cand_block = tl.min(candidate_blocks, axis=0)
+        fallback_block = tl.max(
+            tl.where(valid_block_mask & (block_mass > 0.0), block_ids, 0),
+            axis=0,
+        )
+        selected_block = tl.where(min_cand_block < PADDED_NUM_BLOCKS, min_cand_block, fallback_block)
+        block_prefix_before = tl.sum(tl.where(valid_block_mask & (block_ids < selected_block), block_mass, 0.0), axis=0)
+        remaining_threshold = tl.maximum(global_threshold - block_prefix_before, 0.0)
+
+        # Rebuild token masses only for the selected block.
+        block_offsets = tl.arange(0, BLOCK_SIZE)
+        token_ids = selected_block * BLOCK_SIZE + block_offsets
+        valid_token_mask = token_ids < vocab_size
+        active_token_mask = valid_token_mask & is_random & has_total_mass
+        target_block_logits = tl.load(
+            target_logits_ptr + resample_token_idx * target_logits_stride + token_ids,
+            mask=active_token_mask,
+            other=float("-inf"),
+        ).to(tl.float32)
+
+        selected_block_max = tl.load(
+            local_max_ptr + req_idx * local_max_stride + selected_block,
+            mask=is_random_bonus & has_total_mass,
+            other=0.0,
+        ).to(tl.float32)
+        safe_bonus_logits = tl.where(
+            is_random_bonus & has_total_mass & valid_token_mask, target_block_logits, float("-inf")
+        )
+        selected_block_scale = tl.exp(selected_block_max - safe_bonus_global_max)
+        bonus_token_mass = tl.exp(safe_bonus_logits - selected_block_max) * selected_block_scale
+
+        target_lse = tl.load(
+            target_rejected_logsumexp_ptr + req_idx, mask=is_random_residual & has_total_mass, other=0.0
+        ).to(tl.float32)
+        residual_target_logits = tl.where(
+            is_random_residual & has_total_mass & valid_token_mask,
+            target_block_logits,
+            float("-inf"),
+        )
+        target_log_probs = residual_target_logits - target_lse
+        target_log_probs_base = target_log_probs
+        if USE_BLOCK_VERIFICATION and HAS_DRAFT_LOGITS:
+            log_p_tau = tl.load(
+                cumulative_log_p_ptr + resample_token_idx - 1,
+                mask=is_random_residual & has_total_mass & (resample_idx > 0),
+                other=0.0,
+            )
+            target_log_probs += log_p_tau
+        target_prob = tl.exp(target_log_probs)
+
+        if HAS_DRAFT_LOGITS:
+            draft_block_logits = tl.load(
+                draft_logits_ptr
+                + req_state_idx * draft_logits_stride_0
+                + resample_idx * draft_logits_stride_1
+                + token_ids,
+                mask=valid_token_mask & (token_ids < draft_vocab_size) & is_random_residual & has_total_mass,
+                other=float("-inf"),
+            ).to(tl.float32)
+            draft_temperature = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+            draft_block_logits = draft_block_logits / tl.where(draft_temperature != 0.0, draft_temperature, 1.0)
+            draft_lse = tl.load(
+                draft_rejected_logsumexp_ptr + req_idx, mask=is_random_residual & has_total_mass, other=0.0
+            ).to(tl.float32)
+            draft_prob = tl.exp(draft_block_logits - draft_lse)
+            residual_token_mass = tl.maximum(target_prob - draft_prob, 0.0)
+            if NAN_SAFE:
+                residual_token_mass = tl.where(
+                    draft_lse != draft_lse,
+                    tl.exp(target_log_probs_base),
+                    residual_token_mass,
+                )
+        else:
+            residual_token_mass = tl.where(token_ids != rejected_draft_token, target_prob, 0.0)
+
+        token_mass = tl.where(is_bonus | ~is_valid_rejected_draft, bonus_token_mass, residual_token_mass)
+        token_mass = tl.where(active_token_mask, token_mass, 0.0)
+        selected_block_mass = tl.sum(token_mass, axis=0)
+        has_selected_block_mass = selected_block_mass > 0.0
+        token_prefix = tl.cumsum(token_mass, axis=0)
+        candidate_offsets = tl.where(
+            (token_prefix > remaining_threshold) & valid_token_mask & has_selected_block_mass,
+            block_offsets,
+            BLOCK_SIZE,
+        )
+        selected_offset = tl.min(candidate_offsets, axis=0)
+        fallback_offset = tl.max(tl.where(valid_token_mask & (token_mass > 0.0), block_offsets, 0), axis=0)
+        selected_offset = tl.where(selected_offset < BLOCK_SIZE, selected_offset, fallback_offset)
+
+        categorical_token = tl.minimum(selected_block * BLOCK_SIZE + selected_offset, vocab_size - 1).to(tl.int64)
+        needs_argmax_fallback = is_random & (~(has_total_mass & has_selected_block_mass))
+        if needs_argmax_fallback:
+            # Cold fallback when residual mass underflows to zero (e.g. a sharp
+            # single-token post-top_p distribution where fp32 target_prob ==
+            # draft_prob == 1.0): scan target_logits for the exact target argmax
+            # instead of emitting token 0 (<bos>), keeping zero hot-path cost.
+            best_max = tl.full((), float("-inf"), tl.float32)
+            best_token = tl.full((), 0, tl.int64)
+            for block_idx in tl.range(0, num_blocks):
+                fb_offsets = block_idx * BLOCK_SIZE + block_offsets
+                fb_mask = fb_offsets < vocab_size
+                fb_logits = tl.load(
+                    target_logits_ptr + resample_token_idx * target_logits_stride + fb_offsets,
+                    mask=fb_mask,
+                    other=float("-inf"),
+                ).to(tl.float32)
+                fb_logits = tl.where(fb_logits != fb_logits, float("-inf"), fb_logits)
+                fb_max = tl.max(fb_logits, axis=0)
+                fb_argmax = tl.argmax(fb_logits, axis=0)
+                fb_token = (block_idx * BLOCK_SIZE + fb_argmax).to(tl.int64)
+                is_better = fb_max > best_max
+                best_max = tl.where(is_better, fb_max, best_max)
+                best_token = tl.where(is_better, fb_token, best_token)
+            categorical_token = best_token
+        tl.store(sampled_ptr + req_idx * sampled_stride + resample_idx, categorical_token)
+        tl.store(num_sampled_ptr + req_idx, resample_idx + 1)
 
 
 def resample(
