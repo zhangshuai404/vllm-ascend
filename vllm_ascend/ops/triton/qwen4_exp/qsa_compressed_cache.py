@@ -5,6 +5,12 @@
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend.models.qwen4_exp.c8_formats import (
+    INT8_C8_QUANT_MAX,
+    INT8_C8_SCALE_MIN,
+    qsa_int8_c8_indexer_cache_views,
+)
+from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
 from vllm_ascend.ops.triton.qwen4_exp.qsa import _qsa_indexer_div
 from vllm_ascend.ops.triton.triton_utils import insert_slice
 
@@ -52,7 +58,7 @@ def _quantize_compressed_segments(lo, hi, tail):
     return lo, hi, tail, scale
 
 
-@triton.jit(do_not_specialize=("num_requests",))
+@triton.jit(do_not_specialize=("num_rows", "num_source_rows", "num_requests"))
 def _compress_qsa_groups_norm_mrope_store_segments_kernel(
     raw_keys_ptr,
     raw_positions_ptr,
@@ -101,6 +107,9 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
     HEAD_DIM: tl.constexpr,
     ROPE_DIM: tl.constexpr,
     norm_eps: tl.constexpr,
+    STORE_INT8_C8: tl.constexpr,
+    QUANT_MAX: tl.constexpr,
+    SCALE_MIN: tl.constexpr,
 ) -> None:
     HALF_ROPE: tl.constexpr = ROPE_DIM // 2
     TAIL_DIM: tl.constexpr = HEAD_DIM - ROPE_DIM
@@ -230,21 +239,38 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
             hi = (hi_cos + lo_sin).to(tl.bfloat16)
 
         slot64 = slot.to(tl.int64)
-        destination = (
-            compressed_cache_ptr
-            + slot64 // compressed_page_size * compressed_stride_block
-            + slot64 % compressed_page_size * compressed_stride_token
-        )
-        if QUANTIZE_INDEXER:
-            lo, hi, tail, scale = _quantize_compressed_segments(lo, hi, tail)
-            scale_offset = (
-                slot64 // compressed_page_size * scale_stride_block + slot64 % compressed_page_size * scale_stride_token
-            )
-            tl.store(compressed_scale_ptr + scale_offset, scale)
+        page = slot64 // compressed_page_size
+        tok = slot64 % compressed_page_size
+        destination = compressed_cache_ptr + page * compressed_stride_block + tok * compressed_stride_token
         half = tl.arange(0, HALF_ROPE)
-        tl.store(destination + half * compressed_stride_dim, lo)
-        tl.store(destination + (half + HALF_ROPE) * compressed_stride_dim, hi)
-        tl.store(destination + (tl.arange(0, TAIL_DIM) + ROPE_DIM) * compressed_stride_dim, tail)
+        tail_idx = tl.arange(0, TAIL_DIM) + ROPE_DIM
+        if STORE_INT8_C8:
+            lo_f = lo.to(tl.float32)
+            hi_f = hi.to(tl.float32)
+            tail_f = tail.to(tl.float32)
+            max_abs = tl.maximum(
+                tl.maximum(tl.max(tl.abs(lo_f), 0), tl.max(tl.abs(hi_f), 0)),
+                tl.max(tl.abs(tail_f), 0),
+            )
+            c8_scale = tl.maximum(tl.div_rn(max_abs, QUANT_MAX), SCALE_MIN)
+            q_lo = tl.minimum(tl.maximum(round_c8_symmetric(lo_f, c8_scale), -QUANT_MAX), QUANT_MAX).to(tl.int8)
+            q_hi = tl.minimum(tl.maximum(round_c8_symmetric(hi_f, c8_scale), -QUANT_MAX), QUANT_MAX).to(tl.int8)
+            q_tail = tl.minimum(tl.maximum(round_c8_symmetric(tail_f, c8_scale), -QUANT_MAX), QUANT_MAX).to(tl.int8)
+            tl.store(destination + half * compressed_stride_dim, q_lo)
+            tl.store(destination + (half + HALF_ROPE) * compressed_stride_dim, q_hi)
+            tl.store(destination + tail_idx * compressed_stride_dim, q_tail)
+            tl.store(
+                compressed_scale_ptr + page * scale_stride_block + tok * scale_stride_token,
+                c8_scale.to(tl.float16),
+            )
+        else:
+            if QUANTIZE_INDEXER:
+                lo, hi, tail, scale = _quantize_compressed_segments(lo, hi, tail)
+                scale_offset = page * scale_stride_block + tok * scale_stride_token
+                tl.store(compressed_scale_ptr + scale_offset, scale)
+            tl.store(destination + half * compressed_stride_dim, lo)
+            tl.store(destination + (half + HALF_ROPE) * compressed_stride_dim, hi)
+            tl.store(destination + tail_idx * compressed_stride_dim, tail)
 
 
 def try_qsa_compress_groups_norm_rope_store(
@@ -288,14 +314,29 @@ def try_qsa_compress_groups_norm_rope_store(
         return False
 
     quantized = compressed_scale_cache is not None
-    expected_dtype = torch.float8_e4m3fn if quantized else torch.bfloat16
+    store_int8_c8 = not quantized and compressed_cache.dtype == torch.int8
+    if store_int8_c8 and rows > 128:
+        return False
+    expected_dtype = torch.float8_e4m3fn if quantized else (torch.int8 if store_int8_c8 else torch.bfloat16)
     if (
         compressed_cache.dtype != expected_dtype
-        or compressed_cache.ndim != 4
+        or not compressed_cache.ndim
         or compressed_cache.device != raw_keys.device
         or compressed_cache.stride(-1) != 1
     ):
         return False
+    if store_int8_c8:
+        try:
+            compressed_target, compressed_scales = qsa_int8_c8_indexer_cache_views(compressed_cache)
+        except ValueError:
+            return False
+        if compressed_target.shape[2:] != (1, _HEAD_DIM) or compressed_target.stride(-1) != 1:
+            return False
+    else:
+        if compressed_cache.ndim != 4:
+            return False
+        compressed_target = compressed_cache
+        compressed_scales = compressed_scale_cache
     if compressed_scale_cache is not None and (
         compressed_scale_cache.shape != compressed_cache.shape[:3]
         or compressed_scale_cache.dtype != torch.float32
@@ -332,7 +373,7 @@ def try_qsa_compress_groups_norm_rope_store(
         return False
     if rotary_cache.ndim != 2 or rotary_cache.shape[1] != _ROPE_DIM or not rotary_cache.shape[0]:
         return False
-    for cache in (compressor_state_cache, compressed_cache):
+    for cache in (compressor_state_cache, compressed_target):
         if cache.ndim != 4 or cache.shape[2:] != (1, _HEAD_DIM) or not cache.shape[0] or not cache.shape[1]:
             return False
     if compressor_state_cache.shape[1] < compress_ratio:
@@ -412,19 +453,22 @@ def try_qsa_compress_groups_norm_rope_store(
         RAW_POSITION_OFFSET=position_offset,
         norm_weight_ptr=norm_weight,
         rotary_cache_ptr=rotary_cache,
-        compressed_cache_ptr=compressed_cache.view(torch.uint8) if quantized else compressed_cache,
-        compressed_scale_ptr=compressed_scale_cache if quantized else compressed_cache,
+        compressed_cache_ptr=compressed_target.view(torch.uint8) if quantized else compressed_target,
+        compressed_scale_ptr=compressed_scales if compressed_scales is not None else compressed_target,
         QUANTIZE_INDEXER=quantized,
-        scale_stride_block=compressed_scale_cache.stride(0) if compressed_scale_cache is not None else 0,
-        scale_stride_token=compressed_scale_cache.stride(1) if compressed_scale_cache is not None else 0,
+        scale_stride_block=compressed_scales.stride(0) if compressed_scales is not None else 0,
+        scale_stride_token=compressed_scales.stride(1) if compressed_scales is not None else 0,
         rotary_cache_rows=rotary_cache.shape[0],
         rotary_cache_stride=rotary_cache.stride(0),
-        compressed_stride_block=compressed_cache.stride(0),
-        compressed_stride_token=compressed_cache.stride(1),
-        compressed_stride_dim=compressed_cache.stride(3),
-        compressed_page_size=compressed_cache.shape[1],
-        compressed_num_slots=compressed_cache.shape[0] * compressed_cache.shape[1],
+        compressed_stride_block=compressed_target.stride(0),
+        compressed_stride_token=compressed_target.stride(1),
+        compressed_stride_dim=compressed_target.stride(3),
+        compressed_page_size=compressed_target.shape[1],
+        compressed_num_slots=compressed_target.shape[0] * compressed_target.shape[1],
         norm_eps=norm_eps,
+        STORE_INT8_C8=store_int8_c8,
+        QUANT_MAX=float(INT8_C8_QUANT_MAX),
+        SCALE_MIN=INT8_C8_SCALE_MIN,
         num_warps=1,
         num_stages=1,
     )
