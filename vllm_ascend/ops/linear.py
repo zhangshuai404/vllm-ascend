@@ -29,6 +29,7 @@ import os
 
 import torch
 import torch.nn as nn
+import torch_npu
 from torch.nn.parameter import Parameter
 from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import divide, get_tensor_model_parallel_rank
@@ -57,6 +58,7 @@ from vllm_ascend.ops.linear_op import (
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_NZ,
     ASCEND_QUANTIZATION_METHOD,
     AscendDeviceType,
     _should_trans_nz,
@@ -225,7 +227,30 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
             # matrix has n=1 or k=1. Keep scalar gates such as Qwen MoE's
             # shared_expert_gate in ND format, leaving non-310P policy intact.
             if not keep_nd_weight:
-                layer.weight.data = maybe_trans_nz(layer.weight.data)
+                w_data = layer.weight.data
+                # On Atlas A3, mid/large 2D BF16 unquantized linear weights
+                # (e.g. GDN out_proj, QSA index_qk_proj, MTP projections) get
+                # 1.06x-1.21x lossless decode speedup in FRACTAL_NZ via
+                # aclnnMatmulWeightNz, while tiny linears (N<1280) and lm_head
+                # (N>32768) stay faster in ND.
+                # Note: torch.npu.config.allow_internal_format is write-only in torch_npu
+                # (getattr always returns default False); check ascend_config.weight_nz_mode.
+                if (
+                    os.environ.get("VLLM_ASCEND_DISABLE_BF16_LINEAR_NZ", "0") != "1"
+                    and get_ascend_device_type() == AscendDeviceType.A3
+                    and get_ascend_config().weight_nz_mode >= 1
+                    and w_data.dtype == torch.bfloat16
+                    and w_data.ndim == 2
+                    and w_data.device.type == "npu"
+                    and not is_internal_npu_format(w_data)
+                    and 1280 <= w_data.shape[0] <= 32768
+                    and w_data.shape[1] >= 2048
+                    and w_data.shape[0] % 16 == 0
+                    and w_data.shape[1] % 16 == 0
+                ):
+                    layer.weight.data = torch_npu.npu_format_cast(w_data, ACL_FORMAT_FRACTAL_NZ)
+                else:
+                    layer.weight.data = maybe_trans_nz(w_data)
 
     def apply(
         self,
