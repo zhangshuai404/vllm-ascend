@@ -106,7 +106,11 @@ class AscendGateLinear(GateLinear):
             and self.out_dtype == torch.float32
             and self.bias is None
         ):
-            output = torch.mm(x, self.weight.t(), out_dtype=torch.float32)
+            router_w_zn = getattr(self, "_router_w_zn", None)
+            if router_w_zn is not None:
+                output = torch.ops.vllm.ascend_router_bf16_to_fp32(x, self.weight, router_w_zn)
+            else:
+                output = torch.mm(x, self.weight.t(), out_dtype=torch.float32)
             return output if not self.return_bias else (output, None)
         # Tier 5: cast x to the weight dtype, compute, cast the output to
         # out_dtype (upstream fallback semantics; out_dtype is always set

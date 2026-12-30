@@ -1,3 +1,5 @@
+import os
+
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2024; NVIDIA CORPORATION. All rights reserved.
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
@@ -376,6 +378,30 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         self.num_experts_local = (
             num_experts_local.item() if torch.is_tensor(num_experts_local) else int(num_experts_local)
         )
+        self._contiguous_expert_map_cache: dict[tuple[int, int, int, int], bool] = {}
+
+    def _is_contiguous_expert_map(
+        self,
+        expert_map: torch.Tensor,
+        first_expert_idx: int,
+        last_expert_idx: int,
+    ) -> bool:
+        if getattr(self, "enable_eplb", False):
+            return False
+        key = (expert_map.data_ptr(), expert_map.numel(), first_expert_idx, last_expert_idx)
+        cached = self._contiguous_expert_map_cache.get(key)
+        if cached is not None:
+            return cached
+        if torch.compiler.is_compiling() or (
+            hasattr(torch.npu, "is_current_stream_capturing") and torch.npu.is_current_stream_capturing()
+        ):
+            return False
+        with torch.no_grad():
+            expected = torch.arange(expert_map.numel(), device=expert_map.device)
+            expected_mask = (expected >= first_expert_idx) & (expected < last_expert_idx)
+            is_contig = bool(torch.equal(expert_map != -1, expected_mask))
+        self._contiguous_expert_map_cache[key] = is_contig
+        return is_contig
 
     def token_dispatch(
         self,
@@ -443,12 +469,25 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
 
         if expert_map is not None:
             global_num_experts = len(expert_map) + global_redundant_expert_num
-            # The hook handles remote experts using the original routing weights.
-            if post_gemm2_hook is None:
-                mask = expert_map[topk_ids] != -1
-                topk_weights = topk_weights * mask
             first_expert_idx = get_ep_group().rank_in_group * self.num_experts_local
             last_expert_idx = first_expert_idx + self.num_experts_local
+            # The hook handles remote experts using the original routing weights.
+            if post_gemm2_hook is None:
+                if (
+                    global_redundant_expert_num == 0
+                    and topk_weights.device.type == "npu"
+                    and topk_weights.is_contiguous()
+                    and topk_ids.is_contiguous()
+                    and topk_weights.shape == topk_ids.shape
+                    and not torch.compiler.is_compiling()
+                    and self._is_contiguous_expert_map(expert_map, first_expert_idx, last_expert_idx)
+                ):
+                    from vllm_ascend.ops.triton.moe_expert_mask import mask_topk_weights_range
+
+                    topk_weights = mask_topk_weights_range(topk_weights, topk_ids, first_expert_idx, last_expert_idx)
+                else:
+                    mask = expert_map[topk_ids] != -1
+                    topk_weights = topk_weights * mask
         else:
             first_expert_idx = 0
             last_expert_idx = self.num_experts_local
