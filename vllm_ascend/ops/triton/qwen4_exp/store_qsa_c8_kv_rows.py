@@ -2,6 +2,8 @@
 """Fused dynamic INT8 K and static per-channel INT8 V paged cache writes for Qwen4Exp GBSA."""
 
 import torch
+
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.models.qwen4_exp.c8_formats import (
@@ -75,6 +77,9 @@ def _store_c8_kv_rows(
     total = num_rows * HEADS
     if HEADS == 1:
         vs_cached = tl.load(v_scale + dim) if EVEN_DIM else tl.load(v_scale + dim, dmask, other=1)
+    elif HEADS == 2:
+        vs0_cached = tl.load(v_scale + dim) if EVEN_DIM else tl.load(v_scale + dim, dmask, other=1)
+        vs1_cached = tl.load(v_scale + DIM + dim) if EVEN_DIM else tl.load(v_scale + DIM + dim, dmask, other=1)
     for idx in range(tl.program_id(0), total, tl.num_programs(0)):
         head = idx % HEADS
         row = idx // HEADS
@@ -97,7 +102,15 @@ def _store_c8_kv_rows(
                     k_sc,
                 )
                 v_val = tl.load(values + v_src + dim * v_dim_stride).to(tl.float32)
-                vs_row = vs_cached if HEADS == 1 else tl.load(v_scale + head * DIM + dim)
+                vs_row = (
+                    vs_cached
+                    if HEADS == 1
+                    else (
+                        tl.where(head == 0, vs0_cached, vs1_cached)
+                        if HEADS == 2
+                        else tl.load(v_scale + head * DIM + dim)
+                    )
+                )
                 v_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(v_val, vs_row))
                 v_q = tl.minimum(tl.maximum(v_q, VALUE_MIN), QUANT_MAX).to(tl.int8)
                 tl.store(value_codes + vc_dst + dim, v_q)
@@ -112,7 +125,15 @@ def _store_c8_kv_rows(
                     k_sc,
                 )
                 v_val = tl.load(values + v_src + dim * v_dim_stride, dmask, other=0).to(tl.float32)
-                vs_row = vs_cached if HEADS == 1 else tl.load(v_scale + head * DIM + dim, dmask, other=1)
+                vs_row = (
+                    vs_cached
+                    if HEADS == 1
+                    else (
+                        tl.where(head == 0, vs0_cached, vs1_cached)
+                        if HEADS == 2
+                        else tl.load(v_scale + head * DIM + dim, dmask, other=1)
+                    )
+                )
                 v_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(v_val, vs_row))
                 v_q = tl.minimum(tl.maximum(v_q, VALUE_MIN), QUANT_MAX).to(tl.int8)
                 tl.store(value_codes + vc_dst + dim, v_q, dmask)
@@ -139,6 +160,36 @@ def store_qsa_c8_kv_rows(
         key_cache = key_cache.transpose(1, 2)
         value_cache = value_cache.transpose(1, 2)
     scales_view = key_scales.transpose(1, 2)
+    if (
+        updates >= 1
+        and keys.ndim == 3
+        and values.ndim == 3
+        and scales_view.ndim == 3
+        and scales_view.shape == key_cache.shape[:3]
+        and keys.shape[1] in (1, 2)
+        and keys.shape[2] % 32 == 0
+        and keys.shape[2] <= 512
+        and keys.dtype == torch.bfloat16
+        and values.dtype == torch.bfloat16
+        and v_scale.dtype == torch.float32
+        and key_cache.dtype == torch.int8
+        and value_cache.dtype == torch.int8
+        and scales_view.dtype == torch.float32
+        and slots.dtype in (torch.int32, torch.int64)
+        and keys.is_contiguous()
+        and values.is_contiguous()
+        and v_scale.is_contiguous()
+        and slots.is_contiguous()
+        and key_cache.stride(3) == 1
+        and value_cache.stride(3) == 1
+        and hasattr(torch.ops, "_C_ascend")
+        and get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3)
+        and hasattr(torch.ops._C_ascend, "qsa_store_c8_kv_aiv")
+    ):
+        torch.ops._C_ascend.qsa_store_c8_kv_aiv(
+            keys, values, v_scale, slots, key_cache, value_cache, scales_view
+        )
+        return
     dim = key_cache.shape[-1]
     block = triton.next_power_of_2(dim)
     cores = min(updates * keys.shape[1], get_vectorcore_num())

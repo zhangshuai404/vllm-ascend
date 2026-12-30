@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import torch
+
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.models.qwen4_exp.c8_formats import (
@@ -512,6 +514,27 @@ def pack_qsa_group_indices_npu(
             num_warps=4,
         )
         return out
+    if (
+        block_indices.shape[0] >= 1
+        and block_indices.dtype == torch.int32
+        and query_positions.dtype == torch.int64
+        and sequence_lengths.dtype == torch.int32
+        and token_to_req.dtype == torch.int32
+        and out.dtype == torch.int32
+        and block_indices.is_contiguous()
+        and sequence_lengths.is_contiguous()
+        and out.is_contiguous()
+        and out.shape[1] == block_topk + compress_ratio - 1
+        and block_topk % 8 == 0
+        and block_topk <= 1024
+        and compress_ratio <= 16
+        and hasattr(torch.ops, "_C_ascend")
+        and hasattr(torch.ops._C_ascend, "qsa_pack_group_indices_aiv")
+        and get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3)
+    ):
+        return torch.ops._C_ascend.qsa_pack_group_indices_aiv(
+            block_indices, query_positions, sequence_lengths, token_to_req, compress_ratio, out
+        )
     _pack_qsa_group_indices_kernel[(block_indices.shape[0],)](
         block_indices,
         query_positions,

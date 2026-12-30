@@ -4,6 +4,7 @@
 import math
 
 import torch
+import torch_npu
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.models.qwen4_exp.c8_formats import (
@@ -87,11 +88,24 @@ def prepare_qli_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, 
     tokens, heads, dim = query.shape
     padded_heads = qli_padded_query_heads(heads)
     shape = (tokens, padded_heads)
+    if tokens == 0:
+        padded_codes = torch.empty((*shape, dim), dtype=torch.int8, device=query.device)
+        padded_scales = torch.empty(shape, dtype=torch.float16, device=query.device)
+        weights = torch.empty_like(padded_scales)
+        return padded_codes, padded_scales, weights
+    if (
+        tokens >= 64
+        and heads == padded_heads
+        and query.dtype == torch.bfloat16
+        and query.device.type == "npu"
+    ):
+        padded_codes, scales_f32 = torch_npu.npu_dynamic_quant(query.contiguous())
+        padded_scales = scales_f32.clamp(min=INT8_C8_SCALE_MIN).to(torch.float16)
+        weights = torch.full(shape, 1.0 / math.sqrt(dim), dtype=torch.float16, device=query.device)
+        return padded_codes, padded_scales, weights
     padded_codes = torch.empty((*shape, dim), dtype=torch.int8, device=query.device)
     padded_scales = torch.empty(shape, dtype=torch.float16, device=query.device)
     weights = torch.empty_like(padded_scales)
-    if tokens == 0:
-        return padded_codes, padded_scales, weights
     weight = 1.0 / math.sqrt(dim)
     cores = min(tokens, get_vectorcore_num())
     head_block = min(triton.next_power_of_2(max(heads, 2)), _MAX_HEAD_BLOCK)
