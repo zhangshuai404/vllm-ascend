@@ -351,6 +351,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _maybe_cast_target_lm_head_nz(self)
 
     def _apply(self, fn: "Callable[[Tensor], Tensor]", recurse: bool = True) -> Self:
         if not recurse or not self._share_qsa_topk_buffers:
@@ -558,6 +559,50 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
 upstream_model.Qwen4ExpModel = AscendQwen4ExpModel
 
 
+def _maybe_cast_target_lm_head_nz(model: torch.nn.Module) -> None:
+    """Cast untied BF16 target lm_head weight to bit-exact FRACTAL_NZ on Ascend A2/A3."""
+    try:
+        import torch_npu
+        from vllm.logger import logger
+
+        from vllm_ascend.ascend_config import get_ascend_config
+        from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, AscendDeviceType, get_ascend_device_type
+
+        if get_ascend_config().weight_nz_mode == 0:
+            return
+    except Exception:
+        return
+    device_type = get_ascend_device_type()
+    if device_type not in {AscendDeviceType.A2, AscendDeviceType.A3}:
+        return
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", cfg)
+    if getattr(text_cfg, "tie_word_embeddings", True):
+        return
+    lm_head = getattr(model, "lm_head", None) or getattr(getattr(model, "language_model", None), "lm_head", None)
+    weight = getattr(lm_head, "weight", None)
+    if (
+        isinstance(weight, torch.Tensor)
+        and weight.device.type == "npu"
+        and weight.dtype == torch.bfloat16
+        and weight.ndim == 2
+        and weight.shape[0] % 16 == 0
+        and weight.shape[1] % 16 == 0
+        and torch_npu.get_npu_format(weight) != ACL_FORMAT_FRACTAL_NZ
+    ):
+        try:
+            nz_w = torch_npu.npu_format_cast(weight.data.contiguous(), ACL_FORMAT_FRACTAL_NZ)
+            if torch_npu.get_npu_format(nz_w) == ACL_FORMAT_FRACTAL_NZ:
+                weight.data = nz_w
+                logger.info(
+                    "Cast target lm_head weight %s to lossless BF16 FRACTAL_NZ on Ascend %s",
+                    tuple(weight.shape),
+                    device_type.name,
+                )
+        except Exception as exc:
+            logger.warning_once("Failed to cast target lm_head to FRACTAL_NZ: %s", exc)
+
+
 class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4ExpForCausalLM, SupportsEagle3):
     """Qwen3.8-Flash-Next text model using Ascend platform operators."""
 
@@ -577,6 +622,7 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _maybe_cast_target_lm_head_nz(self)
 
     @classmethod
     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
@@ -647,6 +693,7 @@ class AscendQwen4ExpForConditionalGeneration(
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _maybe_cast_target_lm_head_nz(self)
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
