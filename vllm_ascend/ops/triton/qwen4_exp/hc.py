@@ -666,6 +666,24 @@ def _hc_combine_final(
         raise ValueError("HC combine inputs must be on the same NPU device")
     rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
     if (
+        hc_count == 4
+        and rows >= 1
+        and block_rows == rows
+        and residual.dtype == torch.bfloat16
+        and block_output.dtype == torch.bfloat16
+        and injection.dtype == torch.bfloat16
+        and residual.is_contiguous()
+        and block_output.is_contiguous()
+        and injection.is_contiguous()
+        and group_dim % 16 == 0
+        and hasattr(torch.ops, "_C_ascend")
+        and hasattr(torch.ops._C_ascend, "hc_aiv_combine_final_bf16")
+    ):
+        from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+        if get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3):
+            return torch.ops._C_ascend.hc_aiv_combine_final_bf16(residual, block_output, injection)
+    if (
         _textgr_decomposed_nz_supported()
         and rows >= _HC_ROWPAIR_MIN_ROWS
         and block_rows == rows
