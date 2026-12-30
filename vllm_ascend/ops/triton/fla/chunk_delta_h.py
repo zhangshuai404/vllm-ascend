@@ -51,8 +51,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     STORE_FINAL_STATE: tl.constexpr,
     SAVE_NEW_VALUE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    NT_total,
     HAS_CHECKPOINTS: tl.constexpr,
     CHECKPOINT_STATE_DTYPE: tl.constexpr,
+    OUTPUT_HEAD_FIRST: tl.constexpr,
 ):
     i_nh = tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
@@ -71,6 +73,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         boh = i_n * NT
 
     stride_v = H * V
+    stride_v_new = V if OUTPUT_HEAD_FIRST else stride_v
     stride_k = Hg * K
     stride_w = H * K
 
@@ -102,7 +105,13 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     # main recurrence
     for i_t in range(NT):
         # Cast before multiplying: the products overflow int32 for long batches.
-        h_base = h + (boh + i_t).to(tl.int64) * H * K * V + i_h * K * V
+        if OUTPUT_HEAD_FIRST:
+            if IS_VARLEN:
+                h_base = h + i_h.to(tl.int64) * NT_total * K * V + (boh + i_t).to(tl.int64) * K * V
+            else:
+                h_base = h + (i_n.to(tl.int64) * H + i_h) * NT_total * K * V + i_t.to(tl.int64) * K * V
+        else:
+            h_base = h + (boh + i_t).to(tl.int64) * H * K * V + i_h * K * V
 
         if HAS_CHECKPOINTS:
             if checkpoint_offset > 0 and i_t * BT == checkpoint_offset:
@@ -137,7 +146,13 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         p_k = tl.make_block_ptr(k_base, (K, T), (1, stride_k), (0, i_t * BT), (128, BT), (0, 1))
         b_k = tl.load(p_k, boundary_check=(0, 1))
 
-        v_new_base = v_new + bos.to(tl.int64) * H * V + i_h * V
+        if OUTPUT_HEAD_FIRST:
+            if IS_VARLEN:
+                v_new_base = v_new + i_h.to(tl.int64) * T_max * V + bos.to(tl.int64) * V
+            else:
+                v_new_base = v_new + (i_n.to(tl.int64) * H + i_h) * T_max * V
+        else:
+            v_new_base = v_new + bos.to(tl.int64) * H * V + i_h * V
 
         last_idx = min((i_t + 1) * BT, T) - 1
         b_g_last = tl.load(g + bos + i_h * T_max + last_idx)
@@ -160,7 +175,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         b_v_new1 -= tl.dot(b_w, b_h1_bv1.to(b_w.dtype))
 
         if SAVE_NEW_VALUE:
-            p_v_new1 = tl.make_block_ptr(v_new_base, (T, V), (stride_v, 1), (i_t * BT, v_start1), (BT, 64), (1, 0))
+            p_v_new1 = tl.make_block_ptr(v_new_base, (T, V), (stride_v_new, 1), (i_t * BT, v_start1), (BT, 64), (1, 0))
             tl.store(p_v_new1, b_v_new1.to(p_v_new1.dtype.element_ty), boundary_check=(0, 1))
 
         if USE_G:
@@ -177,7 +192,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         b_v_new2 -= tl.dot(b_w, b_h1_bv2.to(b_w.dtype))
 
         if SAVE_NEW_VALUE:
-            p_v_new2 = tl.make_block_ptr(v_new_base, (T, V), (stride_v, 1), (i_t * BT, v_start2), (BT, 64), (1, 0))
+            p_v_new2 = tl.make_block_ptr(v_new_base, (T, V), (stride_v_new, 1), (i_t * BT, v_start2), (BT, 64), (1, 0))
             tl.store(p_v_new2, b_v_new2.to(p_v_new2.dtype.element_ty), boundary_check=(0, 1))
 
         if USE_G:
@@ -213,6 +228,7 @@ def chunk_gated_delta_rule_fwd_h(
     checkpoint_output: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
     checkpoint_state_dtype: torch.dtype = torch.float32,
+    output_head_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     # This kernel is slightly different from fla to support Q/K with different head numbers.
     # In fla, Q/K always have the same head number, so Hg is always equal to H.
@@ -242,10 +258,13 @@ def chunk_gated_delta_rule_fwd_h(
         )
     assert K <= 256, "current kernel does not support head dimension larger than 256."
 
-    h = k.new_empty(B, NT, H, K, V)
+    if output_head_first:
+        h = k.new_empty(B, H, NT, K, V)
+        v_new = u.new_empty(B, H, T, V) if save_new_value else None
+    else:
+        h = k.new_empty(B, NT, H, K, V)
+        v_new = torch.empty_like(u) if save_new_value else None
     final_state = k.new_empty(N, H, K, V, dtype=torch.float32) if output_final_state else None
-
-    v_new = torch.empty_like(u) if save_new_value else None
 
     def grid(meta):
         return (1, N * H)
@@ -263,8 +282,10 @@ def chunk_gated_delta_rule_fwd_h(
         chunk_offsets=chunk_offsets,
         checkpoint_output=checkpoint_output,
         checkpoint_offsets=checkpoint_offsets,
+        NT_total=NT,
         HAS_CHECKPOINTS=checkpoint_output is not None,
         CHECKPOINT_STATE_DTYPE=state_dtype,
+        OUTPUT_HEAD_FIRST=output_head_first,
         T=T,
         H=H,
         Hg=Hg,

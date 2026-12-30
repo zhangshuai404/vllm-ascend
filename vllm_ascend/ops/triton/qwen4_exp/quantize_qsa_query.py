@@ -2,6 +2,7 @@
 """Dynamic per-token/head INT8 C8 query quantization for Qwen4Exp GBSA."""
 
 import torch
+import torch_npu
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.models.qwen4_exp.c8_formats import (
@@ -49,11 +50,17 @@ def _quantize_c8_query(
 def quantize_qsa_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse INT8 C8 query quantization with the reference FP32 division and rounding."""
     tokens, heads, dim = query.shape
-    codes = torch.empty(query.shape, dtype=torch.int8, device=query.device)
-    scales = torch.empty((tokens, heads), dtype=torch.float32, device=query.device)
     rows = tokens * heads
     if rows == 0:
+        codes = torch.empty(query.shape, dtype=torch.int8, device=query.device)
+        scales = torch.empty((tokens, heads), dtype=torch.float32, device=query.device)
         return codes, scales
+    if rows >= 256 and query.dtype == torch.bfloat16 and query.device.type == "npu":
+        codes, scales = torch_npu.npu_dynamic_quant(query.contiguous())
+        scales = scales.clamp(min=INT8_C8_SCALE_MIN)
+        return codes, scales
+    codes = torch.empty(query.shape, dtype=torch.int8, device=query.device)
+    scales = torch.empty((tokens, heads), dtype=torch.float32, device=query.device)
     blocks = triton.cdiv(rows, _QUERY_BLOCK_ROWS)
     cores = min(blocks, get_vectorcore_num())
     _quantize_c8_query[(cores,)](

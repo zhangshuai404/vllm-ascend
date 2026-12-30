@@ -936,6 +936,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             and packed_rows is None
             and source_row_map is None
         )
+        fuse_int8_c8 = not packed and compressed_cache.dtype == torch.int8
         compression_args = (
             raw_rows,
             position_rows,
@@ -952,7 +953,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         compression_kwargs = {} if source_row_map is None else {"source_row_map": source_row_map}
         if (
             use_qsa_hotpath()
-            and (not quantized or fuse_fp8)
+            and (not quantized or fuse_fp8 or fuse_int8_c8)
             and self.compress_ratio == 4
             and (packed_rows is not None or self._fused_norm_rope_eligible(raw_rows, positions))
             # Packed PCP rows already carry canonical MRoPE positions.
@@ -2535,6 +2536,30 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             layer_kv_format(self) is not QSAKVCacheFormat.BF16
             or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16
         ):
+            if (
+                not self.use_fused_qsa_prepare
+                and self.attn_output_gate
+                and use_qsa_hotpath()
+                and hidden_states.device.type == "npu"
+                and (self.num_heads * self.head_dim) <= 8192
+            ):
+                qkv, _ = self.qkv_proj(hidden_states)
+                num_tokens = hidden_states.shape[0]
+                q, k, v, gate = self._project_qkv_gate(qkv, positions)
+                query = q.view(num_tokens, self.num_heads, self.head_dim)
+                key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
+                value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
+                attn_output = torch.empty_like(query)
+                self._run_qsa(hidden_states, positions, query, key, value, attn_output)
+                flat_output = attn_output.view(num_tokens, -1)
+                if gate is not None:
+                    flat_gate = gate.view(num_tokens, -1)
+                    if flat_output.stride(1) == 1 and flat_gate.stride(1) == 1:
+                        torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(flat_output, flat_gate, num_tokens)
+                    else:
+                        flat_output = flat_output * torch.sigmoid(flat_gate)
+                output, _ = self.o_proj(flat_output)
+                return output
             return super().forward(positions, hidden_states)
         projection_eligible = self.fuse_indexer_projection or can_reuse_qsa_dynamic_quant(
             self.qkv_proj, self.indexer.index_qk_proj

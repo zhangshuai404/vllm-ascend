@@ -325,7 +325,15 @@ def test_chunk_forward_only_returns_converted_intermediates_when_requested(monke
     monkeypatch.setattr(chunk, "chunk_scaled_dot_kkt_fwd", lambda **kwargs: torch.zeros(1))
     monkeypatch.setattr(chunk, "solve_tril", lambda **kwargs: kwargs["A"])
     monkeypatch.setattr(chunk, "recompute_w_u_fwd", lambda **kwargs: (q, v))
-    monkeypatch.setattr(chunk, "chunk_gated_delta_rule_fwd_h", lambda **kwargs: (h, v_new, initial))
+    monkeypatch.setattr(
+        chunk,
+        "chunk_gated_delta_rule_fwd_h",
+        lambda **kwargs: (
+            (h.transpose(1, 2).contiguous(), v_new.transpose(1, 2).contiguous(), initial)
+            if kwargs.get("output_head_first")
+            else (h, v_new, initial)
+        ),
+    )
     # SUPPRESS_LEVEL moved into the function body, so the mock targets the
     # defining module -- same pattern as the #19210 mock follow-up.
     # Resolve the module explicitly to avoid depending on parent attributes,

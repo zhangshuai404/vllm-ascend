@@ -25,8 +25,11 @@ AscendMergedColumnParallelLinear, AscendMergedColumnParallelLinear,
 AscendRowParallelLinear and AscendColumnParallelLinear.
 """
 
+import os
+
 import torch
 import torch.nn as nn
+import torch_npu
 from torch.nn.parameter import Parameter
 from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import divide, get_tensor_model_parallel_rank
@@ -45,6 +48,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
 from vllm_ascend.ops.linear_op import (
     apply_prequantized_column,
@@ -55,7 +59,9 @@ from vllm_ascend.ops.linear_op import (
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
+    AscendDeviceType,
     _should_trans_nz,
+    get_ascend_device_type,
     is_internal_npu_format,
     maybe_trans_nz,
 )
@@ -82,6 +88,40 @@ direct_register_custom_op(
     op_name="unquantized_gemm",
     op_func=unquantized_gemm,
     fake_impl=unquantized_gemm_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+
+def ascend_router_bf16_to_fp32(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    router_w_zn: torch.Tensor,
+) -> torch.Tensor:
+    if (
+        x.ndim == 2
+        and 0 < x.shape[0] <= (128 if get_ascend_device_type() is AscendDeviceType.A2 else 64)
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+    ):
+        return torch.ops._C_ascend.router_aic_bf16_to_fp32(x, router_w_zn)
+    if x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16:
+        return torch.mm(x, weight.t(), out_dtype=torch.float32)
+    return torch.nn.functional.linear(x.float(), weight.float())
+
+
+def ascend_router_bf16_to_fp32_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    router_w_zn: torch.Tensor,
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
+
+
+direct_register_custom_op(
+    op_name="ascend_router_bf16_to_fp32",
+    op_func=ascend_router_bf16_to_fp32,
+    fake_impl=ascend_router_bf16_to_fp32_fake,
     mutates_args=[],
     dispatch_key="PrivateUse1",
 )
@@ -144,6 +184,7 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
 
         keep_nd_weight = _should_keep_nd_for_compatibility_weight(layer.weight.data)
         # must use fp32 to avoid accuracy degradation in dsv4.
+        weight_fp32 = None
         if getattr(layer, "precast_fp32_weight", False):
             weight_fp32 = layer.weight.data.to(torch.float32)
             new_fp32 = weight_fp32 if keep_nd_weight or skip_weight_nz_conversion else maybe_trans_nz(weight_fp32)
@@ -151,6 +192,42 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
             # during RL weight updates. vLLM main (#62326) dropped `prefer_copy`
             # and keeps the parameter object by default.
             replace_parameter(layer, "weight_fp32", new_fp32)
+
+        # On Atlas A2/A3, for MoE router gates producing FP32 logits from lossless
+        # BF16 weights (precast_fp32_weight or AscendGateLinear out_dtype=fp32),
+        # cache a CATLASS zN BF16 view for router_aic_bf16_to_fp32.
+        is_router_fp32_gate = getattr(layer, "precast_fp32_weight", False) or (
+            get_ascend_device_type() != AscendDeviceType.A2
+            and getattr(layer, "out_dtype", None) == torch.float32
+            and layer.weight.data.dtype == torch.bfloat16
+        )
+        if (
+            is_router_fp32_gate
+            and get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3)
+            and hasattr(torch.ops, "_C_ascend")
+            and hasattr(torch.ops._C_ascend, "router_aic_bf16_to_fp32")
+            and getattr(layer, "bias", None) is None
+            and layer.weight.data.ndim == 2
+            and layer.weight.data.device.type == "npu"
+            and layer.weight.data.shape[0] % 32 == 0
+            and layer.weight.data.shape[1] % 256 == 0
+        ):
+            try:
+                _sk = get_ascend_config().ascend_compilation_config.enable_static_kernel
+            except Exception:
+                _sk = False
+            if not _sk:
+                w_bf16 = layer.weight.data.to(torch.bfloat16).contiguous()
+                if layer.weight.data.dtype == torch.bfloat16 or (
+                    weight_fp32 is not None and torch.equal(w_bf16.float(), weight_fp32)
+                ):
+                    e_dim, h_dim = w_bf16.shape
+                    layer._router_w_zn = (
+                        w_bf16.view(e_dim // 16, 16, h_dim // 16, 16)
+                        .permute(0, 2, 3, 1)
+                        .contiguous()
+                        .view(e_dim, h_dim)
+                    )
         if "conv1d" not in layer.prefix and not skip_weight_nz_conversion:
             # 310P torch_npu rejects FRACTAL_NZ matmul when the weight-side
             # matrix has n=1 or k=1. Keep scalar gates such as Qwen MoE's

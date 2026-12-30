@@ -116,9 +116,8 @@ def chunk_gated_delta_rule_fwd(
             checkpoint_output=checkpoint_output,
             checkpoint_offsets=checkpoint_offsets,
             checkpoint_state_dtype=checkpoint_state_dtype,
+            output_head_first=True,
         )
-        h = h.transpose(1, 2).contiguous()
-        v_new = v_new.transpose(1, 2).contiguous()
     else:
         # Compact zero-length segments for the AscendC kernels (see
         # _compact_empty_segments).  chunk_indices_chunk64 is already compact-
@@ -219,9 +218,8 @@ def chunk_gated_delta_rule_fwd(
                 cu_seqlens=cu_seqlens,
                 chunk_indices=chunk_indices_chunk64,
                 chunk_offsets=chunk_offsets_chunk64,
+                output_head_first=True,
             )
-            h = h.transpose(1, 2).contiguous()
-            v_new = v_new.transpose(1, 2).contiguous()
 
     o_ascendc = torch.ops._C_ascend.chunk_fwd_o_vllm(
         q_ascendc,
