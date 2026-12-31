@@ -119,6 +119,28 @@ def _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pr
     return (residual, norm(hidden), post, comb, pre), None, None
 
 
+def _prepare_fla_prefill_qkv(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, str]:
+    """Pack QKV for FLA NPU GDN prefill, preserving head-first BNSD layout on sequence slices."""
+    if all(x.ndim == 4 for x in (q, k, v)):
+        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
+        if all(x.is_contiguous() for x in head_first_qkv):
+            return head_first_qkv[0], head_first_qkv[1], head_first_qkv[2], "BNSD"
+        if all(
+            x.stride(1) == x.shape[3]
+            and x.stride(3) == 1
+            and (x.shape[2] == 1 or x.stride(2) >= x.shape[1] * x.stride(1))
+            and (x.shape[0] == 1 or x.stride(0) >= x.shape[2] * x.stride(2))
+            for x in (q, k, v)
+        ):
+            packed = tuple(x.contiguous() for x in head_first_qkv)
+            return packed[0], packed[1], packed[2], "BNSD"
+    return q.contiguous(), k.contiguous(), v.contiguous(), "BSND"
+
+
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
     _hc_post_pre_norm = None
@@ -1183,13 +1205,7 @@ class BaseDeviceAdaptor:
         """Run the A2/A3 Phase6 FLA NPU GDN prefill kernel."""
         # l2norm is done inside the kernel (use_qk_l2norm_in_kernel=True),
         # so the external l2norm_fwd calls are removed.
-        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
-        if all(x.is_contiguous() for x in head_first_qkv):
-            q, k, v = head_first_qkv
-            layout = "BNSD"
-        else:
-            q, k, v = (x.contiguous() for x in (q, k, v))
-            layout = "BSND"
+        q, k, v, layout = _prepare_fla_prefill_qkv(q, k, v)
         g = g.to(torch.float32).contiguous()
         # fused_gdn_gating already emits sigmoid(beta), so beta is forwarded
         # as-is and the kernel must not apply the sigmoid a second time.
@@ -2420,15 +2436,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         use_chunk32 = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
         # Conv1d head-first output is exposed as BSND views by GDN. Recover
         # its contiguous BNSD storage instead of copying all three tensors.
-        # A token slice in a mixed batch may break contiguity; retain BSND
-        # packing for that case. Gates and output remain sequence-major.
-        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
-        if all(x.is_contiguous() for x in head_first_qkv):
-            q, k, v = head_first_qkv
-            layout = "BNSD"
-        else:
-            q, k, v = (x.contiguous() for x in (q, k, v))
-            layout = "BSND"
+        # Sequence-axis slices of head-first storage are packed directly as
+        # contiguous BNSD to avoid BSND->BNSD transposes; gates remain sequence-major.
+        q, k, v, layout = _prepare_fla_prefill_qkv(q, k, v)
         g = g.to(torch.float32).contiguous()
         beta = beta.to(v.dtype).contiguous()
         initial_state = initial_state.contiguous()
