@@ -117,6 +117,166 @@ def _qsa_rmsnorm_mrope_kernel(
     tl.store(output_row + offsets, output, mask=mask)
 
 
+def _qsa_mrope_vectorcore_grid(num_tiles: int) -> int:
+    from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+    init_device_properties_triton()
+    cores = get_vectorcore_num()
+    if cores <= 0:
+        cores = 48
+    return max(1, min(cores, num_tiles))
+
+
+@triton.jit(do_not_specialize=["num_tokens", "position_stride_axis", "position_stride_token", "cache_rows"])
+def _qsa_rmsnorm_mrope_prefill_persistent_kernel(
+    input_ptr,
+    weight_ptr,
+    cos_sin_ptr,
+    output_ptr,
+    positions_ptr,
+    num_tokens,
+    input_stride_token: tl.int64,
+    input_stride_head: tl.int64,
+    cos_sin_stride_token: tl.int64,
+    output_stride_token: tl.int64,
+    output_stride_head: tl.int64,
+    position_stride_axis: tl.int64,
+    position_stride_token: tl.int64,
+    cache_rows: tl.int64,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    MROPE_SECTION_H: tl.constexpr,
+    MROPE_SECTION_W: tl.constexpr,
+    HAS_MROPE: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    """Persistent prefill RMSNorm+MRoPE avoiding per-lane indirect rotary gathers."""
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    HALF_ROPE: tl.constexpr = ROPE_DIM // 2
+    dims = tl.arange(0, HEAD_DIM)
+    rot = tl.arange(0, HALF_ROPE)
+    w = tl.load(weight_ptr + dims).to(tl.float32) + 1.0
+    if HAS_MROPE:
+        h_mask = (rot % 3 == 1) & (rot < MROPE_SECTION_H * 3)
+        w_mask = (rot % 3 == 2) & (rot < MROPE_SECTION_W * 3)
+    h_offs = tl.arange(0, NUM_HEADS)
+    n_t = (num_tokens + BLOCK_T - 1) // BLOCK_T
+    dt_idx = tl.arange(0, BLOCK_T)[:, None]
+    for tid in range(pid, n_t, num_pids):
+        t0 = tid * BLOCK_T
+        t_offs = t0 + tl.arange(0, BLOCK_T)
+        t_mask = t_offs < num_tokens
+        t_offs64 = t_offs.to(tl.int64)
+        t0_64 = tl.cast(t0, tl.int64)
+        pt0 = tl.load(positions_ptr + t0_64 * position_stride_token).to(tl.int64)
+        pt_vec = tl.load(positions_ptr + t_offs64 * position_stride_token, mask=t_mask, other=pt0).to(tl.int64)
+        is_seq = tl.sum(((pt_vec != (pt0 + tl.arange(0, BLOCK_T))) & t_mask).to(tl.int32)) == 0
+        if HAS_MROPE:
+            ph_vec = tl.load(
+                positions_ptr + position_stride_axis + t_offs64 * position_stride_token, mask=t_mask, other=pt0
+            ).to(tl.int64)
+            pw_vec = tl.load(
+                positions_ptr + 2 * position_stride_axis + t_offs64 * position_stride_token, mask=t_mask, other=pt0
+            ).to(tl.int64)
+            is_seq = is_seq & (tl.sum((((ph_vec != pt_vec) | (pw_vec != pt_vec)) & t_mask).to(tl.int32)) == 0)
+        is_seq = (
+            is_seq & (cache_rows >= BLOCK_T) & (pt0 >= 0) & (pt0 <= cache_rows - BLOCK_T) & (t0 + BLOCK_T <= num_tokens)
+        )
+        if is_seq:
+            cs_base = cos_sin_ptr + pt0 * cos_sin_stride_token
+            cos_2d = tl.load(cs_base + dt_idx.to(tl.int64) * cos_sin_stride_token + rot[None, :]).to(tl.float32)
+            sin_2d = tl.load(cs_base + dt_idx.to(tl.int64) * cos_sin_stride_token + HALF_ROPE + rot[None, :]).to(
+                tl.float32
+            )
+            tok_2d = (t0 + dt_idx).to(tl.int64)
+            for h in tl.static_range(NUM_HEADS):
+                v = tl.load(input_ptr + tok_2d * input_stride_token + h * input_stride_head + dims[None, :]).to(
+                    tl.float32
+                )
+                rstd = tl.rsqrt(tl.sum(v * v, axis=1) / HEAD_DIM + EPS)[:, None]
+                n = (v * rstd * w[None, :]).to(tl.bfloat16)
+                first = extract_slice(n, offsets=(0, 0), sizes=(BLOCK_T, HALF_ROPE), strides=(1, 1))
+                second = extract_slice(n, offsets=(0, HALF_ROPE), sizes=(BLOCK_T, HALF_ROPE), strides=(1, 1))
+                r1 = ((first * cos_2d).to(tl.bfloat16) - (second * sin_2d).to(tl.bfloat16)).to(tl.bfloat16)
+                r2 = ((second * cos_2d).to(tl.bfloat16) + (first * sin_2d).to(tl.bfloat16)).to(tl.bfloat16)
+                out_t = insert_slice(n, r1, offsets=(0, 0), sizes=(BLOCK_T, HALF_ROPE), strides=(1, 1))
+                out_t = insert_slice(out_t, r2, offsets=(0, HALF_ROPE), sizes=(BLOCK_T, HALF_ROPE), strides=(1, 1))
+                tl.store(output_ptr + tok_2d * output_stride_token + h * output_stride_head + dims[None, :], out_t)
+        else:
+            for dt in range(0, BLOCK_T):
+                tok = t0 + dt
+                if tok < num_tokens:
+                    tok64 = tl.cast(tok, tl.int64)
+                    pt = tl.minimum(
+                        tl.maximum(tl.load(positions_ptr + tok64 * position_stride_token).to(tl.int64), 0),
+                        cache_rows - 1,
+                    )
+                    if HAS_MROPE:
+                        ph = tl.minimum(
+                            tl.maximum(
+                                tl.load(positions_ptr + position_stride_axis + tok64 * position_stride_token).to(
+                                    tl.int64
+                                ),
+                                0,
+                            ),
+                            cache_rows - 1,
+                        )
+                        pw = tl.minimum(
+                            tl.maximum(
+                                tl.load(positions_ptr + 2 * position_stride_axis + tok64 * position_stride_token).to(
+                                    tl.int64
+                                ),
+                                0,
+                            ),
+                            cache_rows - 1,
+                        )
+                        rt = cos_sin_ptr + pt * cos_sin_stride_token
+                        if (pt == ph) & (pt == pw):
+                            cos = tl.load(rt + rot).to(tl.float32)[None, :]
+                            sin = tl.load(rt + HALF_ROPE + rot).to(tl.float32)[None, :]
+                        else:
+                            rh = cos_sin_ptr + ph * cos_sin_stride_token
+                            rw = cos_sin_ptr + pw * cos_sin_stride_token
+                            cos = tl.where(
+                                h_mask,
+                                tl.load(rh + rot).to(tl.float32),
+                                tl.where(w_mask, tl.load(rw + rot).to(tl.float32), tl.load(rt + rot).to(tl.float32)),
+                            )[None, :]
+                            sin = tl.where(
+                                h_mask,
+                                tl.load(rh + HALF_ROPE + rot).to(tl.float32),
+                                tl.where(
+                                    w_mask,
+                                    tl.load(rw + HALF_ROPE + rot).to(tl.float32),
+                                    tl.load(rt + HALF_ROPE + rot).to(tl.float32),
+                                ),
+                            )[None, :]
+                    else:
+                        rt = cos_sin_ptr + pt * cos_sin_stride_token
+                        cos = tl.load(rt + rot).to(tl.float32)[None, :]
+                        sin = tl.load(rt + HALF_ROPE + rot).to(tl.float32)[None, :]
+                    v = tl.load(
+                        input_ptr + tok64 * input_stride_token + h_offs[:, None] * input_stride_head + dims[None, :]
+                    ).to(tl.float32)
+                    rstd = tl.rsqrt(tl.sum(v * v, axis=1) / HEAD_DIM + EPS)[:, None]
+                    n = (v * rstd * w[None, :]).to(tl.bfloat16)
+                    first = extract_slice(n, offsets=(0, 0), sizes=(NUM_HEADS, HALF_ROPE), strides=(1, 1))
+                    second = extract_slice(n, offsets=(0, HALF_ROPE), sizes=(NUM_HEADS, HALF_ROPE), strides=(1, 1))
+                    r1 = ((first * cos).to(tl.bfloat16) - (second * sin).to(tl.bfloat16)).to(tl.bfloat16)
+                    r2 = ((second * cos).to(tl.bfloat16) + (first * sin).to(tl.bfloat16)).to(tl.bfloat16)
+                    out_t = insert_slice(n, r1, offsets=(0, 0), sizes=(NUM_HEADS, HALF_ROPE), strides=(1, 1))
+                    out_t = insert_slice(
+                        out_t, r2, offsets=(0, HALF_ROPE), sizes=(NUM_HEADS, HALF_ROPE), strides=(1, 1)
+                    )
+                    tl.store(
+                        output_ptr + tok64 * output_stride_token + h_offs[:, None] * output_stride_head + dims[None, :],
+                        out_t,
+                    )
+
+
 def triton_qsa_rmsnorm_mrope(
     tensor: torch.Tensor,
     weight: torch.Tensor,
@@ -131,6 +291,8 @@ def triton_qsa_rmsnorm_mrope(
         raise ValueError("QSA norm+RoPE input must be [tokens, heads, head_dim]")
     if tensor.dtype != torch.bfloat16 or weight.dtype != tensor.dtype:
         raise ValueError("QSA norm+RoPE requires BF16 input and weight")
+    if weight.device != tensor.device:
+        raise ValueError("QSA norm+RoPE weight and input must share a device")
     if tensor.stride(-1) != 1 or weight.ndim != 1 or weight.shape[0] != tensor.shape[-1]:
         raise ValueError("QSA norm+RoPE requires contiguous head rows and matching weight")
     if cos_sin.ndim not in (2, 3) or cos_sin.shape[-1] != rope_dim:
@@ -153,6 +315,43 @@ def triton_qsa_rmsnorm_mrope(
     output = torch.empty_like(tensor)
     num_tokens, num_heads, head_dim = tensor.shape
     if not num_tokens:
+        return output
+    if (
+        positions is not None
+        and num_tokens >= 256
+        and 1 <= num_heads <= 16
+        and (num_heads & (num_heads - 1)) == 0
+        and head_dim in (64, 128, 256)
+        and rope_dim <= head_dim
+        and ((rope_dim // 2) & ((rope_dim // 2) - 1)) == 0
+        and weight.stride(0) == 1
+    ):
+        block_t = 64 if head_dim <= 128 else 32
+        n_tiles = triton.cdiv(num_tokens, block_t)
+        _qsa_rmsnorm_mrope_prefill_persistent_kernel[(_qsa_mrope_vectorcore_grid(n_tiles),)](
+            tensor,
+            weight,
+            cos_sin,
+            output,
+            positions,
+            num_tokens,
+            tensor.stride(0),
+            tensor.stride(1),
+            cos_sin.stride(0),
+            output.stride(0),
+            output.stride(1),
+            positions.stride(0) if has_mrope else 0,
+            positions.stride(-1),
+            cos_sin.shape[0],
+            NUM_HEADS=num_heads,
+            HEAD_DIM=head_dim,
+            ROPE_DIM=rope_dim,
+            MROPE_SECTION_H=mrope_section[1] if has_mrope else 0,
+            MROPE_SECTION_W=mrope_section[2] if has_mrope else 0,
+            HAS_MROPE=has_mrope,
+            BLOCK_T=block_t,
+            EPS=eps,
+        )
         return output
     # Amortize the position/cache reads while keeping each program's UB small.
     block_heads = min(4, triton.next_power_of_2(num_heads))
