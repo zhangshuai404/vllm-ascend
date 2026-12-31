@@ -183,6 +183,7 @@ class LayerNormFn(torch.autograd.Function):
             is_rms_norm=is_rms_norm,
             activation=activation,
             out=out_2d,
+            return_rstd=out is None,
         )
         if out is not None:
             ctx.mark_dirty(out)

@@ -54,14 +54,14 @@ def test_a5_prefill_layout_preserves_values_and_output(kind, chunk32_enabled):
     )
 
     def fused(q, k, v, g, beta, **kwargs):
-        expected_layout = "BNSD" if kind == "head_first" else "BSND"
+        expected_layout = "BNSD" if kind in ("head_first", "mixed_slice") else "BSND"
         assert kwargs["layout"] == expected_layout
         assert kwargs["chunk_size"] == (32 if chunk32_enabled else 64)
         expected_indices = meta.chunk_indices_chunk32_host if chunk32_enabled else meta.chunk_indices_chunk64_host
         assert kwargs["chunk_indices"] is expected_indices
         for actual, original in zip((q, k, v), qkv):
             assert actual.is_contiguous()
-            expected = original.transpose(1, 2) if kind == "head_first" else original
+            expected = original.transpose(1, 2) if kind in ("head_first", "mixed_slice") else original
             torch.testing.assert_close(actual, expected)
             if kind == "head_first":
                 assert actual.data_ptr() == original.data_ptr()
@@ -104,12 +104,8 @@ def test_head_first_l2norm_fallback_accepts_multiple_heads(backend, sliced):
             # forwards the tensors untouched and only picks the layout by
             # contiguity: a sliced head-first view cannot stay contiguous.
             assert kwargs["use_qk_l2norm_in_kernel"] is True
-            if sliced:
-                assert kwargs["layout"] == "BSND"
-                expected = [x.contiguous() for x in qkv]
-            else:
-                assert kwargs["layout"] == "BNSD"
-                expected = [x.transpose(1, 2) for x in qkv]
+            assert kwargs["layout"] == "BNSD"
+            expected = [x.transpose(1, 2).contiguous() for x in qkv]
             for got, want in zip((q, k, v), expected):
                 assert got.is_contiguous()
                 torch.testing.assert_close(got, want)
