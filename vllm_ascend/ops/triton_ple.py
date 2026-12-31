@@ -227,7 +227,7 @@ def _ple_conv_decode_kernel(
 
 
 # Write back separately so every token reads the old state.
-@triton.jit(do_not_specialize=["has_token_map"])
+@triton.jit(do_not_specialize=["has_token_map", "num_tokens", "num_inputs"])
 def _ple_conv_writeback_kernel(
     x_ptr,
     state_ptr,
@@ -236,6 +236,8 @@ def _ple_conv_writeback_kernel(
     has_init_ptr,
     token_idx_ptr,
     has_token_map,
+    num_tokens,
+    num_inputs,
     state_idx_stride,
     state_bs,
     state_ws,
@@ -273,15 +275,20 @@ def _ple_conv_writeback_kernel(
             mask=c_mask & from_state & src_ok,
             other=0.0,
         )
-        input_t = q_start + m - STATE_LEN
-        input_t = tl.load(
-            token_idx_ptr + input_t,
-            mask=has_token_map & (~from_state),
-            other=input_t,
+        raw_t = q_start + m - STATE_LEN
+        raw_ok = (~from_state) & (raw_t >= 0) & (raw_t < num_tokens)
+        safe_raw_t = tl.where(raw_ok, raw_t, 0)
+        mapped_t = tl.load(
+            token_idx_ptr + safe_raw_t,
+            mask=has_token_map & raw_ok,
+            other=safe_raw_t,
         ).to(tl.int64)
+        input_t = tl.where(has_token_map, mapped_t, safe_raw_t.to(tl.int64))
+        in_ok = raw_ok & (input_t >= 0) & (input_t < num_inputs)
+        safe_in_t = tl.where(in_ok, input_t, 0)
         input_value = tl.load(
-            x_ptr + input_t * C + c_offs,
-            mask=c_mask & (~from_state),
+            x_ptr + safe_in_t * C + c_offs,
+            mask=c_mask & in_ok,
             other=0.0,
         )
         value = tl.where(from_state, state_value, input_value)
@@ -543,6 +550,134 @@ def ple_conv_spec(
     )
 
 
+def _ple_vectorcore_grid(num_tiles: int) -> int:
+    from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+    init_device_properties_triton()
+    cores = get_vectorcore_num()
+    if cores <= 0:
+        cores = 48
+    return max(1, min(cores, num_tiles))
+
+
+@triton.jit
+def _ple_find_request_index(qsl_ptr, tok, num_reqs, bs_iters):
+    """Locate request index `r` containing token `tok` via bounded binary search."""
+    lo = tl.full([], 1, tl.int32)
+    hi = tl.full([], num_reqs + 1, tl.int32)
+    for _ in range(bs_iters):
+        mid = (lo + hi) // 2
+        qmid = tl.load(qsl_ptr + mid, mask=mid <= num_reqs, other=0)
+        pred = qmid <= tok
+        lo = tl.where(pred, mid + 1, lo)
+        hi = tl.where(pred, hi, mid)
+    return tl.minimum(lo - 1, num_reqs - 1)
+
+
+@triton.jit(do_not_specialize=["num_tokens", "num_reqs", "bs_iters"])
+def _ple_conv_prefill_tiled_kernel(
+    x_ptr,
+    state_ptr,
+    w_ptr,
+    residual_ptr,
+    outer_residual_ptr,
+    state_idx_ptr,
+    qsl_ptr,
+    has_init_ptr,
+    num_tokens,
+    num_reqs,
+    bs_iters,
+    state_idx_stride,
+    state_bs,
+    state_ws,
+    state_cs,
+    C: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    STATE_LEN: tl.constexpr,
+    DILATION: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    NULL_STATE_ID: tl.constexpr,
+    FUSE_RESIDUAL: tl.constexpr,
+):
+    """Persistent token-tiled PLE short convolution for long prefill batches.
+
+    Interior tiles belonging to a single non-null request with `j0 >= STATE_LEN`
+    avoid per-token binary search and load contiguous [BLOCK_T, BLOCK_C] tiles.
+    Boundary, prologue, NULL-state, and trailing padding tokens fall back to
+    exact token-wise `_store_ple_conv_output` semantics with 64-bit offsets.
+    """
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    n_c = C // BLOCK_C
+    n_t = (num_tokens + BLOCK_T - 1) // BLOCK_T
+    total_tiles = n_t * n_c
+    dt_offs = tl.arange(0, BLOCK_T)[:, None]
+    total_real = tl.load(qsl_ptr + num_reqs)
+    for tile in range(pid, total_tiles, num_pids):
+        pid_c = tile % n_c
+        pid_t = tile // n_c
+        t0 = pid_t * BLOCK_T
+        c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        c_mask = c_offs < C
+        r = _ple_find_request_index(qsl_ptr, t0, num_reqs, bs_iters)
+        q_start = tl.load(qsl_ptr + r)
+        q_end = tl.load(qsl_ptr + r + 1)
+        sid = tl.load(state_idx_ptr + r * state_idx_stride).to(tl.int64)
+        j0 = t0 - q_start
+        # Full interior tile: bounded by both request end and physical tensor length.
+        if (sid != NULL_STATE_ID) & (j0 >= STATE_LEN) & (t0 + BLOCK_T <= q_end) & (t0 + BLOCK_T <= num_tokens):
+            acc = tl.zeros([BLOCK_T, BLOCK_C], tl.float32)
+            for k in tl.static_range(0, KERNEL_SIZE):
+                wk = tl.load(w_ptr + k * C + c_offs).to(tl.float32)[None, :]
+                in_t = ((t0 + DILATION * k - STATE_LEN) + dt_offs).to(tl.int64)
+                tap = tl.load(x_ptr + in_t * C + c_offs[None, :]).to(tl.float32)
+                acc += wk * tap
+            out_t = (t0 + dt_offs).to(tl.int64)
+            conv = acc.to(residual_ptr.dtype.element_ty).to(tl.float32)
+            conv_out = (conv * tl.sigmoid(conv)).to(residual_ptr.dtype.element_ty)
+            if FUSE_RESIDUAL:
+                orig = tl.load(residual_ptr + out_t * C + c_offs[None, :])
+                ple_out = (orig + conv_out).to(residual_ptr.dtype.element_ty)
+                outer = tl.load(outer_residual_ptr + out_t * C + c_offs[None, :])
+                tl.store(residual_ptr + out_t * C + c_offs[None, :], outer.to(tl.float32) + ple_out.to(tl.float32))
+            else:
+                tl.store(residual_ptr + out_t * C + c_offs[None, :], conv_out)
+        else:
+            for dt in range(0, BLOCK_T):
+                t = t0 + dt
+                if t < num_tokens:
+                    t64 = tl.cast(t, tl.int64)
+                    in_range = t < total_real
+                    r2 = _ple_find_request_index(qsl_ptr, t, num_reqs, bs_iters)
+                    qs2 = tl.load(qsl_ptr + r2)
+                    j2 = (t - qs2).to(tl.int32)
+                    sid2 = tl.load(state_idx_ptr + r2 * state_idx_stride).to(tl.int64)
+                    state_ok = sid2 != NULL_STATE_ID
+                    out_ok = in_range & state_ok
+                    acc1 = tl.zeros([BLOCK_C], tl.float32)
+                    if out_ok:
+                        has_init2 = tl.load(has_init_ptr + r2) != 0
+                        base_s = state_ptr + sid2 * state_bs
+                        for k in tl.static_range(0, KERNEL_SIZE):
+                            h = j2 + DILATION * k
+                            from_s = h <= STATE_LEN - 1
+                            if from_s:
+                                tap1 = tl.load(
+                                    base_s + h * state_ws + c_offs * state_cs,
+                                    mask=c_mask & has_init2,
+                                    other=0.0,
+                                ).to(tl.float32)
+                            else:
+                                in_idx = tl.cast(qs2 + h - STATE_LEN, tl.int64)
+                                tap1 = tl.load(x_ptr + in_idx * C + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                            wk1 = tl.load(w_ptr + k * C + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                            acc1 += wk1 * tap1
+                    _store_ple_conv_output(
+                        acc1, residual_ptr, outer_residual_ptr, t64, c_offs, c_mask, out_ok, C, FUSE_RESIDUAL
+                    )
+
+
 def ple_conv_prefill(
     inputs: torch.Tensor,
     residual: torch.Tensor,
@@ -583,32 +718,82 @@ def ple_conv_prefill(
     # Constexpr flags eliminate accesses to optional None arguments. Without a
     # token map, state_indices is an unused but device-resident placeholder.
     weights_by_tap = conv_weights.transpose(0, 1).contiguous()
-    _ple_conv_kernel[(T, triton.cdiv(C, BLOCK_C))](
-        inputs,
-        conv_state,
-        weights_by_tap,
-        residual,
-        outer_residual,
-        state_indices,
-        query_start_loc,
-        has_initial_states,
-        token_indices if token_indices is not None else state_indices,
-        token_indices is not None,
-        num_reqs,
-        binary_search_iters,
-        state_idx_stride,
-        state_bs,
-        state_ws,
-        state_cs,
-        C=C,
-        BLOCK_C=BLOCK_C,
-        STATE_LEN=state_len,
-        DILATION=dilation,
-        KERNEL_SIZE=K,
-        FUSE_RESIDUAL=outer_residual is not None,
-        NULL_STATE_ID=NULL_BLOCK_ID,
-        num_warps=PLE_NUM_WARPS,
-    )
+    if num_reqs == 0:
+        if T > 0:
+            if outer_residual is not None:
+                residual.copy_(outer_residual.to(torch.float32) + residual.to(torch.float32))
+            else:
+                residual.zero_()
+        return
+    if (
+        token_indices is None
+        and T >= 512
+        and C % PLE_BLOCK_C == 0
+        and state_cs == 1
+        and inputs.is_contiguous()
+        and residual.is_contiguous()
+        and (outer_residual is None or outer_residual.is_contiguous())
+        and query_start_loc.stride(0) == 1
+        and has_initial_states.stride(0) == 1
+        and query_start_loc.numel() > num_reqs
+        and has_initial_states.numel() >= num_reqs
+        and conv_weights.shape[0] == C
+        and inputs.device == conv_state.device == conv_weights.device == residual.device
+        and (outer_residual is None or outer_residual.device == inputs.device)
+    ):
+        total_tiles = triton.cdiv(T, 16) * (C // PLE_BLOCK_C)
+        _ple_conv_prefill_tiled_kernel[(_ple_vectorcore_grid(total_tiles),)](
+            inputs,
+            conv_state,
+            weights_by_tap,
+            residual,
+            outer_residual if outer_residual is not None else residual,
+            state_indices,
+            query_start_loc,
+            has_initial_states,
+            T,
+            num_reqs,
+            binary_search_iters,
+            state_idx_stride,
+            state_bs,
+            state_ws,
+            state_cs,
+            C=C,
+            BLOCK_T=16,
+            BLOCK_C=PLE_BLOCK_C,
+            STATE_LEN=state_len,
+            DILATION=dilation,
+            KERNEL_SIZE=K,
+            NULL_STATE_ID=NULL_BLOCK_ID,
+            FUSE_RESIDUAL=outer_residual is not None,
+        )
+    else:
+        _ple_conv_kernel[(T, triton.cdiv(C, BLOCK_C))](
+            inputs,
+            conv_state,
+            weights_by_tap,
+            residual,
+            outer_residual,
+            state_indices,
+            query_start_loc,
+            has_initial_states,
+            token_indices if token_indices is not None else state_indices,
+            token_indices is not None,
+            num_reqs,
+            binary_search_iters,
+            state_idx_stride,
+            state_bs,
+            state_ws,
+            state_cs,
+            C=C,
+            BLOCK_C=BLOCK_C,
+            STATE_LEN=state_len,
+            DILATION=dilation,
+            KERNEL_SIZE=K,
+            FUSE_RESIDUAL=outer_residual is not None,
+            NULL_STATE_ID=NULL_BLOCK_ID,
+            num_warps=PLE_NUM_WARPS,
+        )
     if not write_back:
         return
 
@@ -620,6 +805,8 @@ def ple_conv_prefill(
         has_initial_states,
         token_indices if token_indices is not None else state_indices,
         token_indices is not None,
+        T,
+        inputs.shape[0],
         state_idx_stride,
         state_bs,
         state_ws,
